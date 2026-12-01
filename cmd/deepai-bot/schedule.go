@@ -4,19 +4,50 @@ import (
 	"database/sql"
 	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
-	"github.com/millken/deepai/pkg/config"
 	"github.com/millken/deepai-bot/internal/schedule"
 	"github.com/millken/deepai/pkg/tools"
+	"gopkg.in/yaml.v3"
 )
+
+// ScheduleYAML is the `schedule:` section of ~/.deepai/config.yaml, owned by deepai-bot.
+type ScheduleYAML struct {
+	Enabled               *bool  `yaml:"enabled,omitempty"`
+	Timezone              string `yaml:"timezone,omitempty"`
+	Confirm               string `yaml:"confirm,omitempty"`
+	ConfirmTimeout        string `yaml:"confirm_timeout,omitempty"`
+	AllowNested           bool   `yaml:"allow_nested,omitempty"`
+	MinInterval           string `yaml:"min_interval,omitempty"`
+	MaxSchedules          int    `yaml:"max_schedules,omitempty"`
+	MaxConcurrentRuns     int    `yaml:"max_concurrent_runs,omitempty"`
+	MaxRunsPerDay         int    `yaml:"max_runs_per_day,omitempty"`
+	RunHistory            int    `yaml:"run_history,omitempty"`
+	DefaultTimeout        string `yaml:"default_timeout,omitempty"`
+	DefaultAnswerTimeout  string `yaml:"default_answer_timeout,omitempty"`
+	DefaultMaxAutoAnswers int    `yaml:"default_max_auto_answers,omitempty"`
+}
+
+func loadScheduleYAML(path string) ScheduleYAML {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ScheduleYAML{}
+	}
+	var wrapper struct {
+		Schedule ScheduleYAML `yaml:"schedule"`
+	}
+	if err := yaml.Unmarshal(data, &wrapper); err != nil {
+		return ScheduleYAML{}
+	}
+	return wrapper.Schedule
+}
 
 // scheduleConfig translates the config.yaml `schedule:` section into the
 // effective service config. Invalid durations are ignored with a warning so a
 // typo in one field never stops the bot from starting.
-func scheduleConfig(cfg config.Config) schedule.Config {
+func scheduleConfig(y ScheduleYAML) schedule.Config {
 	out := schedule.DefaultConfig()
-	y := cfg.Schedule
 	if y.Enabled != nil {
 		out.Enabled = *y.Enabled
 	}
@@ -50,8 +81,8 @@ func scheduleConfig(cfg config.Config) schedule.Config {
 // newScheduleService builds the Service on bot.db (scoped to workDir so
 // multiple repos sharing ~/.deepai/bot/bot.db keep independent leases and
 // tasks) or in memory under --ephemeral, and registers the `schedule` tool.
-func newScheduleService(registry *tools.Registry, cfg config.Config, db *sql.DB, workDir string) (*schedule.Service, schedule.Store, schedule.Config, error) {
-	c := scheduleConfig(cfg)
+func newScheduleService(registry *tools.Registry, y ScheduleYAML, db *sql.DB, workDir string) (*schedule.Service, schedule.Store, schedule.Config, error) {
+	c := scheduleConfig(y)
 	c.WorkDir = workDir
 	if !c.Enabled {
 		return nil, nil, c, nil

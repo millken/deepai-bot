@@ -315,18 +315,18 @@ func newBotRuntime(ctx context.Context, opts botOptions) (_ *botRuntime, err err
 			slog.Warn("memory auto-migrate failed", "err", err)
 		}
 		memClient := memory.NewLLMClient(defaultProvider, defaultModelName)
-		memService.WithReviewer(memClient)
 		rtCfg.MemoryService = memService
 		rtCfg.MemoryExtractor = memClient
 	}
 
 	// Timed tasks live in the same bot.db (or in memory with --ephemeral).
 	// Only the bot registers the tool; the CLI never opens these tables.
-	schedCfg := scheduleConfig(cfg)
+	schedYAML := loadScheduleYAML(config.ConfigFile())
+	schedCfg := scheduleConfig(schedYAML)
 	var schedSvc *schedule.Service
 	var schedStore schedule.Store
 	if !opts.DisableSchedule {
-		schedSvc, schedStore, schedCfg, err = newScheduleService(registry, cfg, db, workDir)
+		schedSvc, schedStore, schedCfg, err = newScheduleService(registry, schedYAML, db, workDir)
 		if err != nil {
 			return nil, err
 		}
@@ -455,7 +455,6 @@ func registerTools(registry *tools.Registry, modelReg *llm.ModelRegistry, defaul
 
 	all := []models.Tool{
 		builtin.BashTool(),
-		builtin.CIWaitTool(),
 		clarification.AskClarificationToolWithMode(cfg.IsAutonomous()),
 		tools.TaskTool(agent.NewSubagentPool(subExecutor, subagentTimeout), agentOpts),
 	}

@@ -7,20 +7,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/millken/deepai/pkg/config"
 	"github.com/millken/deepai-bot/internal/schedule"
 	"github.com/millken/deepai/pkg/tools"
 )
 
 func TestScheduleConfigDefaultsAndOverrides(t *testing.T) {
-	def := scheduleConfig(config.Config{})
+	def := scheduleConfig(ScheduleYAML{})
 	if !def.Enabled || def.Confirm != "ask" || def.MinInterval != 5*time.Minute ||
 		def.MaxConcurrentRuns != 2 || def.MaxSchedules != 50 || def.DefaultTimeout != 30*time.Minute {
 		t.Fatalf("defaults = %+v", def)
 	}
 
 	off := false
-	cfg := config.Config{Schedule: config.ScheduleYAML{
+	cfg := ScheduleYAML{
 		Enabled:              &off,
 		Timezone:             "Asia/Taipei",
 		Confirm:              "auto",
@@ -31,7 +30,7 @@ func TestScheduleConfigDefaultsAndOverrides(t *testing.T) {
 		MaxConcurrentRuns:    3,
 		AllowNested:          true,
 		DefaultAnswerTimeout: "15m",
-	}}
+	}
 	got := scheduleConfig(cfg)
 	if got.Enabled || got.Timezone != "Asia/Taipei" || got.Confirm != "auto" ||
 		got.MinInterval != time.Minute || got.ConfirmTimeout != 2*time.Minute ||
@@ -40,7 +39,7 @@ func TestScheduleConfigDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("overrides = %+v", got)
 	}
 
-	bad := scheduleConfig(config.Config{Schedule: config.ScheduleYAML{MinInterval: "not-a-duration"}})
+	bad := scheduleConfig(ScheduleYAML{MinInterval: "not-a-duration"})
 	if bad.MinInterval != 5*time.Minute {
 		t.Fatalf("invalid duration should fall back, got %s", bad.MinInterval)
 	}
@@ -48,7 +47,7 @@ func TestScheduleConfigDefaultsAndOverrides(t *testing.T) {
 
 func TestNewScheduleServiceRegistersTool(t *testing.T) {
 	reg := tools.NewRegistry()
-	svc, store, cfg, err := newScheduleService(reg, config.Config{}, nil, "")
+	svc, store, cfg, err := newScheduleService(reg, ScheduleYAML{}, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,9 +66,7 @@ func TestNewScheduleServiceRegistersTool(t *testing.T) {
 
 	off := false
 	disabledReg := tools.NewRegistry()
-	svc2, store2, _, err := newScheduleService(disabledReg, config.Config{
-		Schedule: config.ScheduleYAML{Enabled: &off},
-	}, nil, "")
+	svc2, store2, _, err := newScheduleService(disabledReg, ScheduleYAML{Enabled: &off}, nil, "")
 	if err != nil || svc2 != nil || store2 != nil || disabledReg.Get("schedule") != nil {
 		t.Fatalf("disabled = %v, %v, %v, %v", svc2, store2, err, disabledReg.Get("schedule"))
 	}
@@ -82,7 +79,7 @@ func TestNewScheduleServiceSQLiteStore(t *testing.T) {
 	}
 	defer db.Close()
 	reg := tools.NewRegistry()
-	svc, store, _, err := newScheduleService(reg, config.Config{}, db, "/proj/a")
+	svc, store, _, err := newScheduleService(reg, ScheduleYAML{}, db, "/proj/a")
 	if err != nil {
 		t.Fatal(err)
 	}
