@@ -1,6 +1,6 @@
-# Project Findings：`deepai-app` 旁路问题发现与一键治理闭环架构设计（v5 精简实战版）
+# Project Findings：`deepai-app` 旁路问题发现与一键治理闭环架构设计（v5.1 精简实战版）
 
-> 状态：**草案 v5（基于 v4 评审反思进行架构瘦身与产品闭环重构）**。日期：2026-12-26。
+> 状态：**草案 v5.1（已闭环对抗式自审 `V5-H1..H4`、`V5-M1..M4`，见 §9.2）**。日期：2026-12-26。
 > 目标：在 `deepai-app` 日常多项目使用中，以**零主上下文税、极低前台开销、宁缺毋滥高信噪比**的方式捕获真正有价值的项目隐患与避坑规则，沉淀于独立 SQLite 问题池，并通过**一键行动闭环（`/swarm` 修复、`gh issue`、项目 Skill、解决/忽略）**直接完成消费；用两周真实采纳率验证价值后，再决定是否扩展离线批量治理。
 > 参照：`google-research/harness2`（arXiv:2610.14224）、`deepai-app` 运行时（`internal/bot`、`internal/swarm`、`internal/wfsvc`、`internal/schedule`、`internal/store`、`internal/memory`、`internal/bot/training.go`）及 `millken/deepai-eval`（`internal/evalcmd/evolve.go`）。
 > 不在本文范围：在线热路径自动改写系统提示词、未经人工确认静默提交/推送业务代码、内置自动化双臂对照试修引擎（`--mode verify`）。
@@ -55,11 +55,12 @@ v4 在并发安全、日志轮转与故障恢复上打磨得像数据库内核�
 | # | 代码事实 | 源码位置 | 架构约束与决策 |
 |---|---|---|---|
 | **F1** | `m.global` 不承载 `tool_call_end` / `steer_applied`（且 `translateAgentEvent` 置空 `te.Result`），`1024` 缓冲满时直接断开订阅者 | `internal/bot/manager.go:1593-1598`、`internal/bot/bus.go:17,95-101` | 不经 `SubscribeAll` 反向拼装轨迹；在各结算边界直挂轻量化非阻塞 `Tap` |
-| **F2** | 会话新增消息在 `EventTurnEnd` 发布前已写入 `app.db`（`m.opts.Store.AppendMessage`）；Swarm 讨论已持久化于 `swarms/<id>/board.jsonl` | `internal/bot/manager.go:1566-1570`、`internal/swarm/board.go:49-60` | 前台只投递极小引用 `EventRef`；后台命中通道 B 门控时直接回读完整原文 |
+| **F2** | 会话新增消息在 `EventTurnEnd` 发布前已写入 `app.db`（`m.opts.Store.AppendMessage`），但 `messages` 表**无 `turn_id` 列**（仅 `(id, session_id, seq, ...)`）；Swarm 讨论已持久化于 `swarms/<id>/board.jsonl` | `internal/bot/manager.go:1566-1570`、`../deepai/pkg/chat/session.go:51-62`、`internal/swarm/board.go:49-60` | 前台 `EventRef` 携带精确 `MsgSeqStart`/`MsgSeqEnd`，后台经 `SessionMessageLoader.LoadRange` 回读完整原文（兼适配 `MemoryStore`） |
 | **F3** | `agentConversation.RunTurn` 构造 `agent.AgentConfig` 时尚未传入 `Metrics` | `internal/bot/agentruntime.go:286-312` | 补挂回合级内存 `turnMetricsCollector` 回传标量 `[]ToolResultMetric` |
 | **F4** | 多工作区已有 `canonicalDir` 归一化；`SwarmState.WorkDir` 与 `wfsvc.RunView.WorkDir` 均保留宿主项目根路径 | `internal/bot/workspaces.go:14-35`、`internal/swarm/board.go:70-73`、`internal/wfsvc/manager.go:118` | 后台 Worker 统一还原宿主项目根路径，确保多平面记录归入同一 `project_id` |
 | **F5** | `POST /v1/swarms` 已支持接收 `{work_dir, title, prompt}` 自动建会话、`EnsureSwarm` 并提交 `/swarm` 任务 | `internal/bot/swarm_bridge.go:313-375` | 一键「拉起 `/swarm` 修复」直接复用既有编排链路，零重复造轮子 |
-| **F6** | `SecretStore` 存第三方明文密钥；`training.go` 提供 `hasHiddenOrControlUnicode`、`validateTrainingTextSafety` 与 `rejectStoredBotSecrets` | `internal/bot/secrets.go:38-45`、`internal/bot/training.go:40-77,169-205` | 复用于 Stage-0 脱敏 Fail-Closed 及项目 Skill 写入前安全校验 |
+| **F6** | `SecretStore` 存第三方明文密钥；`training.go` 的 `hasHiddenOrControlUnicode`、`validateTrainingTextSafety` 与 `rejectStoredBotSecrets` 均为 `package bot` **未导出函数** | `internal/bot/secrets.go:38-45`、`internal/bot/training.go:40-77,169-205` | 由 `bot` 桥接层向 `findings` 注入校验回调（`SkillValidator`），避免循环依赖并复用动态 Shell 块拦截 |
+| **F6b** | **项目 Skill 仅在进程启动时按单一 `workDir` 加载进 `BaseSkills`**，`agentConversation.RunTurn` 每回合只克隆 `BaseSkills` + `botSkillsDir`，未按 `in.WorkDir` 动态加载项目目录 | `cmd/deepai-app/runtime.go:199-200`、`internal/bot/agentruntime.go:233-249` | Task 3 同步补齐 `agentruntime.go` 按回合动态加载 `<in.WorkDir>/.deepai/skills/`，保证多工作区写入即热生效 |
 | **F7** | Workflow 真实终态枚举为 `OutcomeError` / `OutcomeStalled` / `OutcomeTimeout` / `OutcomeMemory`（不存在 `"failed"`） | `../deepai/pkg/workflow/runstore.go:19-28`、`internal/wfsvc/manager.go:938-966` | Phase 2 通道 A 精确匹配该四态，排除 `OutcomeOK`、`OutcomeRunning` 与 `OutcomeCancelled` |
 | **F8** | 派生执行会重建 `SendOptions` 或派生子 `Run`（队列、未消费 `steer`、`WakeCoordinator`、Schedule `TriggerChain`、`wfsvc`）；`appHomeFn` 支撑测试隔离；HTTP 非 `GET/HEAD` 自动校验 `CanWrite()`；`go.mod` `replace` 指向 `../deepai` | `internal/bot/queue.go`、`internal/bot/manager.go:1615-1621`、`internal/bot/swarm_bridge.go`、`internal/swarm/tools.go`、`internal/schedule/service.go`、`internal/schedule/automation.go`、`internal/wfsvc/manager.go`、`internal/wfsvc/tools.go`、`cmd/deepai-app/runtime.go:85-97`、`internal/bot/server.go:262-326`、`go.mod:7,117` | 持久化传递 `DisableFindings`；测试用 `t.TempDir()`；写接口复用 `CanWrite()`；实施 PR 前同步 `deepai` 依赖版本 |
 
@@ -142,7 +143,7 @@ type ToolMetricSummary struct {
     ToolName   string // bash / edit_file / run_code / ...
     Status     string // completed / failed / ...
     Outcome    string // run_code: ok / error / timeout / call_limit / memory / cancelled
-    TargetKey  string // 归一化命令前缀或文件名（<= 128B 纯标量，供硬故障去重）
+    TargetKey  string // 文件类工具取 ToolResultMetric.Path，其余（含 bash）取 ToolResultMetric.ArgsHash（零命令明文泄漏）
     DurationMs int64
 }
 
@@ -152,7 +153,10 @@ type EventRef struct {
     WorkDir         string              // 原始工作区路径（后台 Worker 统一归一化）
     SessionID       string
     TurnID          string
+    MsgSeqStart     int                 // 本回合落库消息起始 seq（含），供 LoadRange 精确切片
+    MsgSeqEnd       int                 // 本回合落库消息结束 seq（含）
     SwarmID         string
+    CompletedEdge   bool                // Swarm 仅在 prevStatus!=Completed && newStatus==Completed 单次跃迁边沿置 true
     RunID           string              // Workflow / Schedule 运行 ID
     Model           string              // 当前回合模型别名（供观察员默认同源复用）
     TurnStatus      string              // completed | failed | timed_out | cancelled
@@ -161,9 +165,9 @@ type EventRef struct {
     WorkflowOutcome string              // error | stalled | timeout | memory | ok | cancelled
     ScheduleStatus  string              // failed | timed_out | ...
     AutoAnswers     int
-    HadSteer        bool                // 本回合是否触发过 EventSteerApplied
+    HadSteer        bool                // runTurn 的 emit 包装器收到 EventSteerApplied 时置 true
     HasReviewerPost bool                // Swarm 完结时是否含 role=="reviewer" 发言
-    SideHintLikely  bool                // 仅基于 FinalOutput 的轻量内存预筛标记（不拷贝正文）
+    SideHintLikely  bool                // 只读扫描本回合 out.Messages[len(history):] 全部 RoleAI 文本（零拷贝）
     Metrics         []ToolMetricSummary // 最多保留 32 项标量摘要
     DisableFindings bool
     OccurredAt      time.Time
@@ -191,7 +195,7 @@ type EventRef struct {
 | **Phase 2** | `workflow_run_failed` | `WorkflowOutcome` ∈ `{OutcomeError, OutcomeStalled, OutcomeTimeout, OutcomeMemory}`（排除 `OutcomeOK`、`OutcomeRunning`、`OutcomeCancelled`） | `project_domain` |
 | **Phase 2** | `schedule_run_degraded` | `ScheduleStatus` ∈ `{failed, timed_out}` 或 `AutoAnswers > 0` | `project_domain` |
 
-**同日窗口聚合去重**：对所有通道 A 记录计算 `dedup_key = sha256(project_id + "|" + signal_kind + "|" + target_key + "|" + YYYY-MM-DD)`，执行：
+**同日窗口聚合与 `dismissed` 防复弹**：对所有通道 A 记录计算 `dedup_key = sha256(project_id + "|" + signal_kind + "|" + target_key + "|" + YYYY-MM-DD)`。入库前在单事务内先查同 `dedup_key` 当日是否已存在 `status = 'dismissed'` 的记录——若已存在则仅累加 metrics、**当日不再新建 `open` 行**（次日新日期键才重新评估）；否则执行：
 `INSERT ... ON CONFLICT(dedup_key) WHERE dedup_key IS NOT NULL AND status = 'open' DO UPDATE SET occurrence_count = occurrence_count + 1, updated_at = excluded.updated_at, git_head = excluded.git_head`。
 
 ### 4.4 通道 B：高信噪比语义观察员（按需回读完整上下文 + 先脱敏后裁剪）
@@ -201,10 +205,10 @@ type EventRef struct {
 仅保留 **2 类高信噪比门控**：
 
 1. **`side_observation`（Swarm `reviewer` 遗留 & 带代码坐标的顺手隐患）**：
-   - Swarm 完结且 `HasReviewerPost == true`：后台读取 `swarms/<id>/board.jsonl` 中评审与收尾消息，仅提取明确未被本次合入的遗留隐患；
-   - 普通 Chat Turn 命中 `SideHintLikely`（规则：`FinalOutput` **同时**包含“范围外顺手提示”短语如 `顺便发现` / `另外注意` / `不在本次` / `未修改` 与明确文件路径/行号坐标如 `foo.go:123` 或 `src/...`）：后台从 `app.db` 回读本回合完整消息进行结构化提取。
+   - Swarm 仅在 **`CompletedEdge == true`**（`Active → Completed` 单次状态跃迁边沿）且 `HasReviewerPost == true` 时触发（忽略后续重复 `swarm_updated`）：后台读取 `swarms/<id>/board.jsonl` 中评审与收尾消息，仅提取明确未被本次合入的遗留隐患；
+   - 普通 Chat Turn 命中 `SideHintLikely`（`runTurn` 零拷贝只读扫描 `out.Messages[len(history):]` 中**全部 `RoleAI` 文本 `Content`**，不限于最后一句 `FinalOutput`；要求**同时**包含“范围外顺手提示”短语如 `顺便发现` / `另外注意` / `不在本次` / `未修改` 与明确文件路径/行号坐标如 `foo.go:123` 或 `src/...`）：后台通过注入的 **`SessionMessageLoader.LoadRange(ctx, sessionID, msgSeqStart, msgSeqEnd)`**（同时适配 `SQLiteSessionStore` 与 `MemoryStore`）精确回读本回合消息，杜绝排队续跑读串回合。
 2. **`user_steer_correction`（用户中途 `steer` 纠偏）**：
-   - 回合内实际触发过 `EventSteerApplied`（`HadSteer == true`）：后台从 `app.db` 回读本回合完整消息（包含被纠偏前的操作与用户插话），专门判断是否暴露出**可复用的项目工程约定/构建命令/禁区规则**（`target_hint="project_skill"`）。若只是临时需求变更或一次性偏好，提示词要求直接返回 `{"findings": []}`（零落盘）。
+   - `runTurn` 的 `emit` 包装器捕获到 `EventSteerApplied` 后置 `HadSteer == true`：后台同样经 `SessionMessageLoader.LoadRange` 精确回读本回合完整消息（包含被纠偏前的操作与用户插话），专门判断是否暴露出**可复用的项目工程约定/构建命令/禁区规则**（`target_hint="project_skill"`）。若只是临时需求变更或一次性偏好，提示词要求直接返回 `{"findings": []}`（零落盘）。
 
 **两步脱敏安全管道与模型信任边界**：
 
@@ -228,7 +232,7 @@ type EventRef struct {
 
 ### 5.1 选型与运行时隔离
 
-- **物理独立于 `app.db`**：避免与高频对话消息持久化争夺写锁；启动时设置 `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`。
+- **物理独立于 `app.db` 与 `modernc.org/sqlite` DSN 规范**：避免与高频对话消息持久化争夺写锁；打开 DSN 统一对齐 `app.db`：`dbPath + "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"`（确保连接池每条新连接均生效，而非单次 `db.Exec("PRAGMA ...")`），写连接池固定 `SetMaxOpenConns(1)`。
 - **跨进程原生协同**：后台守护进程单写者 Worker 负责异步采集写入；CLI 子命令通过 SQLite WAL + `busy_timeout` 原生读写，无需手写 `flock` 或字节游标。
 - **测试与临时模式**：`findings.Service` 显式接收 `DBPath string`（生产为 `filepath.Join(appHome(), "findings.db")`，单测为 `t.TempDir()`，`--ephemeral` 模式不启用）。
 - **Worktree 反向溯源与后台 Git 快照**：Swarm 直接取 `SwarmState.WorkDir`（手动补录命中 `<appHome>/worktrees/...` 时后台执行 `500ms` 超时 `git rev-parse --path-format=absolute --git-common-dir` 还原）；Workflow 路径剥离 `/.worktrees/<name>`。后台按 `project_id` 缓存 `5s` TTL 的 `git status --porcelain=v2 --branch --untracked-files=no`（`500ms` 超时），记录 `git_head` 与三态 `git_dirty`。
@@ -269,7 +273,7 @@ CREATE TABLE IF NOT EXISTS findings (
     axis              TEXT NOT NULL,                  -- project_domain | agent_invariant
     target_hint       TEXT NOT NULL,                  -- code_or_issue | project_skill | workflow_guard | global_harness
     severity          TEXT NOT NULL DEFAULT 'medium', -- low | medium | high
-    status            TEXT NOT NULL DEFAULT 'open',   -- open | actioned | resolved | dismissed
+    status            TEXT NOT NULL DEFAULT 'open',   -- open | actioning | actioned | resolved | dismissed
     title             TEXT NOT NULL,
     detail            TEXT NOT NULL,
     files_json        TEXT NOT NULL DEFAULT '[]',     -- JSON string[]
@@ -282,6 +286,7 @@ CREATE TABLE IF NOT EXISTS findings (
     cluster_id        TEXT REFERENCES clusters(id),
     action_type       TEXT NOT NULL DEFAULT '',       -- swarm | issue | skill | resolved | dismissed
     action_ref_json   TEXT NOT NULL DEFAULT '{}',     -- {"swarm_id":...} / {"issue_url":...} / {"skill_path":...}
+    action_started_at INTEGER,                        -- 置 actioning 的抢占时间戳（供超时核对/恢复）
     dismiss_reason    TEXT NOT NULL DEFAULT '',
     exported_at       INTEGER,                        -- agent_invariant 幂等导出时间戳
     created_at        INTEGER NOT NULL,
@@ -321,30 +326,32 @@ CREATE TABLE IF NOT EXISTS triage_leases (
 
 ### 6.1 一键行动执行器（打破“报告吃灰”）
 
-Web 抽屉与 CLI 直接对每条 `open` Finding 提供 **4 个即时闭环动作**（全部要求 `CanWrite()` 与人工确认，执行成功后更新 `status`、`action_type`、`action_ref_json` 并计入北极星采纳指标）：
+Web 抽屉与 CLI 直接对每条 `open` Finding 提供 **4 个即时闭环动作**（全部要求 `CanWrite()` 与人工确认）：
+
+> **防双击/并发原子抢占状态机（`V5-H3`）**：执行任何外部副作用（`/swarm`、`gh issue create`、写入 `SKILL.md`）**之前**，必须在 SQLite `BEGIN IMMEDIATE` 事务中原子执行 `UPDATE findings SET status = 'actioning', action_started_at = ?, action_type = ? WHERE id = ? AND status = 'open'`。若影响行数为 `0`，直接返回 `409 Conflict`（附当前状态与已有 `action_ref`）；动作明确失败则回退 `status = 'open'`，成功则置 `status = 'actioned'` 并回填 `action_ref_json` 与计入北极星采纳指标。进程崩溃遗留的超时 `actioning` 行允许人工核对后通过 `PATCH` 重置回 `open` 或标为 `actioned`/`resolved`。
 
 1. **拉起 `/swarm` 修复（`POST /v1/findings/{id}/actions/swarm`）**：
-   - 复用 `swarm_bridge.go`（`POST /v1/swarms` 内部逻辑）在 `project.canon_dir` 创建新会话与 Swarm，自动拼装包含 Finding 标题、详情、`files` 坐标、脱敏 `evidence` 及来源会话 ID 的修复提示词（`DisableFindings: false`，以便修复过程中顺手发现的新隐患仍可入池；若由 Phase 2 Triage 衍生则置 `true`）；
-   - 将 Finding 更新为 `status='actioned'`、`action_type='swarm'`，回填 `action_ref={"session_id":...,"swarm_id":...}`。
+   - 抢占成功后复用 `swarm_bridge.go`（`POST /v1/swarms` 内部逻辑）在 `project.canon_dir` 创建新会话与 Swarm，自动拼装包含 Finding 标题、详情、`files` 坐标、脱敏 `evidence` 及来源会话 ID 的修复提示词（`DisableFindings: false`，以便修复过程中顺手发现的新隐患仍可入池；若由 Phase 2 Triage 衍生则置 `true`）；
+   - 成功后更新 `status='actioned'`、`action_ref={"session_id":...,"swarm_id":...}`。
 2. **创建 GitHub Issue（`POST /v1/findings/{id}/actions/issue`）**：
-   - 支持 `preview: true` 先返回可编辑的 `title` / `body` 草案并可选执行 `gh issue list --state open --search` 查重提示；
-   - 用户确认（`preview: false`）后在 `project.canon_dir` 调用 `gh issue create --title ... --body ...`，解析返回 URL 后更新 `status='actioned'`、`action_type='issue'`、`action_ref={"issue_url":...}`。
+   - 支持 `preview: true` 先返回可编辑的 `title` / `body` 草案并可选执行 `gh issue list --state open --search` 查重提示（预览不抢占状态）；
+   - 用户确认（`preview: false`）抢占成功后在 `project.canon_dir` 调用 `gh issue create --title ... --body ...`，解析返回 URL 后更新 `status='actioned'`、`action_ref={"issue_url":...}`。
 3. **沉淀为项目 Skill（`POST /v1/findings/{id}/actions/skill`）**：
    - 面向 `target_hint='project_skill'`（典型如 `user_steer_correction` 提炼的构建命令/规范），生成带 frontmatter 的 Skill Markdown 草案；
-   - 写入前**强制校验**：① 名称校验（`^[a-z0-9][a-z0-9_-]{0,47}$`）与路径穿越防线，严格限定目标路径在 `<canon_dir>/.deepai/skills/<name>/SKILL.md` 内；② 复用 `validateTrainingTextSafety` 与 `rejectStoredBotSecrets` 拦截注入与明文凭据；
-   - 用户预览确认后落盘并更新 `status='actioned'`、`action_type='skill'`、`action_ref={"skill_path":...}`。
+   - 写入前**强制校验**：① 名称校验（`^[a-z0-9][a-z0-9_-]{0,47}$`）与路径穿越防线，严格限定目标路径在 `<canon_dir>/.deepai/skills/<name>/SKILL.md` 内；② 通过 `bot` 桥接层注入的 `SkillValidator` 回调复用 `validateTrainingTextSafety`、`rejectStoredBotSecrets` 与动态 Shell 块（``!`...` ``）拦截（`V5-H1`）；③ **防静默覆盖**：目标 `SKILL.md` 已存在时默认返回 `409 Conflict`，仅当请求显式传 `overwrite: true` 时覆写（`V5-H3`）；
+   - **热加载配套**：同步在 `internal/bot/agentruntime.go:233-249` 按回合动态加载 `<in.WorkDir>/.deepai/skills/`（`!in.Extensions.IsolatedPrompt && in.WorkDir != ""`），确保写入后下一回合立刻生效（`V5-H1`）。
 4. **标记已解决 / 忽略（`PATCH /v1/findings/{id}`）**：
-   - 一键设为 `resolved` 或 `dismissed`（可选附 `dismiss_reason`），直接反映问题池真实信噪比。
+   - 一键设为 `resolved` 或 `dismissed`（可选附 `dismiss_reason`），也支持将超时卡死的 `actioning` 手工核对后重置回 `open`。
 
 ### 6.2 轻量集中治理 Triage（Phase 2，砍掉 `--mode verify`）
 
 当日常采纳率证明问题池长期值得批量整理时，再启用轻量 Triage：
 
 1. **触发条件**：项目存在 `status='open'` 且未归簇记录，**或**存在 `clusters.status='active'` 且当前已提交 `HEAD != last_checked_head`。
-2. **租约防并发**：在 `triage_leases` 中通过 SQLite `BEGIN IMMEDIATE` 获取租约（支持 `expires_at` 防死进程残留；已被占用则返回 `409 Conflict`）。
-3. **固定 `target_head` 只读快照核实**：解析已提交 `target_head` SHA，创建临时分离 worktree（`~/.deepai/app/tmp/triage-<project_id>`，`git worktree add --detach`，`defer` 必清理），避免业务工作区未提交修改导致误判 `resolved_upstream`。
+2. **租约防并发与心跳续期（`V5-M1`）**：在 `triage_leases` 中通过 SQLite `BEGIN IMMEDIATE` 获取租约（支持 `expires_at` 防死进程残留；已被占用则返回 `409 Conflict`）；持租约期间后台按 **`TTL/3` 心跳续期 `expires_at`**，防止慢 Triage 被误抢占。
+3. **固定 `target_head` 只读快照核实（`V5-M2`）**：若目标目录**非 Git 仓或尚无提交（unborn `HEAD`）**，跳过临时 worktree 检出并禁用 `resolved_upstream` 自动销账；否则创建临时分离 worktree（`~/.deepai/app/tmp/triage-<project_id>`）前先 `os.RemoveAll` 清理残留目录并执行 `git -C <canon_dir> worktree prune`（清除 `SIGKILL` 死引用），再执行 `git worktree add --detach`（`defer` 清理），避免业务工作区未提交修改导致误判 `resolved_upstream`。
 4. **只读聚类与查重**：启动锚定只读视图的 Triage Agent（`DisableFindings: true`），联合新记录与存量 `active` 簇去重、核查源码是否已在 `target_head` 修复、并调用 `gh issue list --state open` 关联既有 Issue。
-5. **`--dry-run` 与单事务提交**：`--dry-run` 清理临时视图后直接返回内存预览（**零写库**）；正式运行通过**单个原生 SQLite `BEGIN IMMEDIATE ... COMMIT` 事务**原子写入 `triage_runs`、更新 `clusters` 与 `findings`（关联 `cluster_id` 或置为 `resolved`/`dismissed`），并释放 `triage_leases`。
+5. **`--dry-run` 与带租约 CAS 的单事务提交（`V5-M1`）**：`--dry-run` 清理临时视图后直接返回内存预览（**零写库**）；正式运行在**单个原生 SQLite `BEGIN IMMEDIATE ... COMMIT` 事务**首句校验 `SELECT 1 FROM triage_leases WHERE project_id = ? AND owner_id = ? AND expires_at > ?`（失守则立即回滚报错，杜绝并发双写覆盖），通过后原子写入 `triage_runs`、更新 `clusters` 与 `findings`，并释放 `triage_leases`。
 6. **不变量导出**：`deepai-app findings export-invariants` 按 `axis='agent_invariant' AND exported_at IS NULL` 输出 JSONL 供 `deepai-eval evolve` 消费，并在同一 SQLite 事务中回填 `exported_at`。
 
 ---
@@ -396,13 +403,13 @@ deepai-app findings export-invariants [-o out.jsonl]        # 幂等导出 agent
 
 1. **Task 1：SQLite 存储层、Worktree 溯源、完整脱敏裁剪与窗口聚合去重**
    - 文件：`internal/findings/{types.go, store.go, store_test.go}`
-   - 验收：`go test -race ./internal/findings` 通过，覆盖：WAL 并发读写无锁冲突、Swarm/Workflow Worktree 溯源、`dedup_key` 同日 `open` 累加且 `resolved` 后新建、跨 `16 KiB` 裁剪边界合成密钥经 `ScrubFullText → CropSanitizedText` 零残片泄漏。
+   - 验收：`go test -race ./internal/findings` 通过，覆盖：`modernc.org/sqlite` DSN 参数在多连接下生效且 WAL 并发读写无锁冲突、Swarm/Workflow Worktree 溯源、`dedup_key` 同日 `open` 累加、`dismissed` 当日不复弹而次日重开（`V5-M3`）、跨 `16 KiB` 裁剪边界合成密钥经 `ScrubFullText → CropSanitizedText` 零残片泄漏。
 2. **Task 2：`turnMetricsCollector`、纯引用 `Tap`、收紧通道 A、按需回读观察员与防递归隔离**
    - 文件：`go.mod`（同步 `deepai`）、`internal/store/store.go`、`internal/bot/{agentruntime.go, runtime.go, queue.go, manager.go, swarm_bridge.go}`、`internal/swarm/{board.go, manager.go, tools.go}`、`internal/findings/{tap.go, observer.go, tap_test.go}`
-   - 验收：`go test -race ./internal/findings ./internal/bot/... ./internal/swarm/...` 通过，覆盖：阻塞 SQLite 写入下 `EventTurnEnd` 先行完成（零阻塞前台）；单次或偶发 `bash`/编辑失败 **0 入池**、连续失败 `>= 3` 次正常入池；Swarm `reviewer` 遗留与用户 `steer` 纠偏正确回读完整原文并在脱敏后调用观察员；`SecretStore` 报错时 Fail-Closed 零外发；`DisableFindings` 在队列、未消费 `steer`、`Swarm` 与 `WakeCoordinator` 中全链路短路。
-3. **Task 3：一键行动执行器、HTTP API、CLI 与 Web 工作台闭环**
-   - 文件：`internal/findings/{actions.go, actions_test.go}`、`internal/bot/{findings_bridge.go, protocol.go, server.go, metrics.go, findings_http_test.go}`、`cmd/deepai-app/{findings_cmd.go, serve.go, runtime.go}`、`internal/bot/web/{index.html, app.js, styles.css}`
-   - 验收：`go vet ./... && go test -race ./...` 通过；覆盖只读 Token `403` 拦截、`/v1/findings` 手动补录 `8 KiB` 超限 `400`、一键 `/swarm` 关联回填、Skill 写入路径穿越与凭据拦截、Web 消息气泡「📌 记入项目池」与项目抽屉基本操作。
+   - 验收：`go test -race ./internal/findings ./internal/bot/... ./internal/swarm/...` 通过，覆盖：阻塞 SQLite 写入下 `EventTurnEnd` 先行完成（零阻塞前台）；单次或偶发 `bash`/编辑失败 **0 入池**、同一 `Path`/`ArgsHash` 连续失败 `>= 3` 次正常入池且零命令明文泄漏（`V5-H4`）；`SessionMessageLoader.LoadRange` 在排队续跑下不串回合、`Swarm` 仅在 `CompletedEdge` 单次触发（`V5-H2`）；`emit` 捕获 `HadSteer` 及全回合 `RoleAI` 扫描命中中间回复里的顺手隐患（`V5-M4`）；`SecretStore` 报错时 Fail-Closed 零外发；`DisableFindings` 在队列、未消费 `steer`、`Swarm` 与 `WakeCoordinator` 中全链路短路。
+3. **Task 3：一键行动执行器、项目 Skill 动态加载、HTTP API、CLI 与 Web 工作台闭环**
+   - 文件：`internal/findings/{actions.go, actions_test.go}`、`internal/bot/{agentruntime.go, findings_bridge.go, protocol.go, server.go, metrics.go, findings_http_test.go}`、`cmd/deepai-app/{findings_cmd.go, serve.go, runtime.go}`、`internal/bot/web/{index.html, app.js, styles.css}`
+   - 验收：`go vet ./... && go test -race ./...` 通过；覆盖只读 Token `403` 拦截、`/v1/findings` 手动补录 `8 KiB` 超限 `400`、双击/并发一键行动原子抢占返回 `409 Conflict`（`V5-H3`）、Skill 目标文件已存在默认 `409`、Skill 写入路径穿越/动态 Shell 块/凭据拦截及**多工作区写入 `<in.WorkDir>/.deepai/skills/` 后下一回合热生效**（`V5-H1`）、Web 消息气泡「📌 记入项目池」与项目抽屉基本操作。
 
 ### Phase 1 → Phase 2 演进门槛（Gate）
 
@@ -417,11 +424,13 @@ deepai-app findings export-invariants [-o out.jsonl]        # 幂等导出 agent
    - 验收：精确匹配 Workflow 四类失败终态（排除 `OutcomeOK`/`OutcomeCancelled`）；验证 `治理任务 A → TriggerChain → 默认配置下游 B 失败` 零记录且不污染 B 的独立周期运行。
 5. **Task 5：轻量离线 Batch Triage 与 `agent_invariant` 导出**
    - 文件：`internal/findings/{triage.go, triage_test.go}`、`cmd/deepai-app/findings_cmd.go`、`internal/bot/findings_bridge.go`
-   - 验收：覆盖 `triage_leases` 并发 `409 Conflict`、`--dry-run` 严格零写库、未提交工作区修改不误判 `resolved_upstream`、新提交触发存量 `active` 簇复验、单 SQLite 事务原子提交以及 `export-invariants` 幂等不重复导出。
+   - 验收：覆盖 `triage_leases` 并发 `409 Conflict` + 心跳续期与失守租约 CAS 中止回滚（`V5-M1`）、非 Git/空仓降级与残留 worktree `prune`（`V5-M2`）、`--dry-run` 严格零写库、未提交工作区修改不误判 `resolved_upstream`、新提交触发存量 `active` 簇复验、单 SQLite 事务原子提交以及 `export-invariants` 幂等不重复导出。
 
 ---
 
-## 9. 版本演进与 v4 → v5 瘦身对照
+## 9. 版本演进与修订记录
+
+### 9.1 v4 → v5 瘦身对照
 
 | 维度 | v4 设计（`650d525`） | v5 精简实战版 | 演进原因 |
 |---|---|---|---|
@@ -431,3 +440,16 @@ deepai-app findings export-invariants [-o out.jsonl]        # 幂等导出 agent
 | **通道 B（观察员）** | 含 `>= 15` 步绕路与 `TODO/FIXME/race/leak` 宽泛高频词 | 仅保留 Swarm `reviewer` 遗留、带代码坐标的顺手发现与用户 `steer` 纠偏 | 剔除脑补废话与高频误报，聚焦最高信息密度信号 |
 | **交付与验证** | 静态 `report.md` + 内置 `--mode verify` 四重双臂对照自动试修 | **一键行动闭环（`/swarm`、`gh issue`、`.deepai/skills/`、解决/忽略）** + 两周 Gate 后再做轻量 Triage | 消除“报告吃灰”最后一公里，避免与 `/swarm` 重复造低 ROI 轮子 |
 | **安全/并发不变量** | R1–R3（非阻塞、幂等提交、防递归、先脱敏再裁剪、Fail-Closed、固定 `target_head`） | **全部完整保留**，并由 SQLite 事务、纯引用回读、两步脱敏管道等更简单原语直接承接 | 安全与正确性不降级，实现与维护成本大幅下降 |
+
+### 9.2 v5 → v5.1 对抗式自审修订
+
+| 编号 | 级别 | 对抗式自审发现的缺陷 | v5.1 闭环方案 |
+|---|---|---|---|
+| **V5-H1** | High | 多工作区模式下 `agentruntime.go` 未按 `in.WorkDir` 加载项目 `.deepai/skills/`，且 `training.go` 校验函数未导出 | Task 3 补齐按回合动态加载 `<in.WorkDir>/.deepai/skills/`；由 `bot` 注入 `SkillValidator` 回调（复用动态 Shell 块与凭据拦截） |
+| **V5-H2** | High | `messages` 表无 `turn_id` 导致排队续跑回读串回合；`swarm_updated` 可重复触发观察员 | `EventRef` 增 `MsgSeqStart/MsgSeqEnd` 与 `CompletedEdge`；后台经 `SessionMessageLoader.LoadRange` 精确切片回读 |
+| **V5-H3** | High | 一键行动执行前无状态抢占，双击/重试会重复建 Issue 或双开 Swarm；Skill 覆写缺保护 | 新增 `status='actioning'` 与 `action_started_at` 在 `BEGIN IMMEDIATE` 中原子抢占（冲突返回 `409`）；`SKILL.md` 已存在默认 `409` |
+| **V5-H4** | High | `ToolResultMetric` 无 `bash` 命令前缀字段，强截参数引入未脱敏泄漏面 | `TargetKey` 严格对齐现有字段：文件类取 `Path`，其余（含 `bash`）取 `ArgsHash` |
+| **V5-M1** | Medium | `triage_leases` 缺续期与提交时 `owner_id` CAS，慢 Triage 会并发双写覆盖 | 持租约期间按 `TTL/3` 心跳续期；正式提交事务首句核验 `owner_id` 与 `expires_at` |
+| **V5-M2** | Medium | `triage_view` 未处理非 Git/空仓降级与 `SIGKILL` 残留 worktree | 非 Git/unborn `HEAD` 跳过检出并禁用自动销账；创建前先清理目录并 `git worktree prune` |
+| **V5-M3** | Medium | `modernc.org/sqlite` 需 DSN 设 PRAGMA；当日已 `dismiss` 硬故障 5 分钟后会复弹 | 统一 DSN 参数与 `SetMaxOpenConns(1)`；同 `dedup_key` 当日已 `dismissed` 则抑制新建 `open` |
+| **V5-M4** | Medium | `runTurn` 未记录 `hadSteer`；仅扫描 `FinalOutput` 会漏检中间回复中的顺手隐患 | `emit` 包装器捕获 `EventSteerApplied` 置 `hadSteer=true`；零拷贝扫描本回合全部 `RoleAI` 文本 |
