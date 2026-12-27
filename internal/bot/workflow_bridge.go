@@ -2,6 +2,7 @@ package bot
 
 import (
 	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/millken/deepai-deck/internal/findings"
 	"github.com/millken/deepai-deck/internal/wfsvc"
+	"github.com/millken/deepai/pkg/agent"
 	"github.com/millken/deepai/pkg/workflow"
 )
 
@@ -64,6 +66,13 @@ func WorkflowOnEvent(m *Manager) func(wfsvc.WireEvent) {
 				Time:     now,
 				Workflow: payload,
 			})
+		case wfsvc.EventAuthorEvent:
+			payload := map[string]any{"author": true, "work_dir": evt.WorkDir}
+			if ev, ok := evt.Payload.(agent.AgentEvent); ok {
+				raw, _ := json.Marshal(ev)
+				payload["event"] = json.RawMessage(raw)
+			}
+			m.global.publish(Event{Type: EventWorkflowEvent, Time: now, Workflow: payload})
 		case wfsvc.EventRunFinished:
 			m.global.publish(Event{
 				Type:     EventWorkflowRunFinished,

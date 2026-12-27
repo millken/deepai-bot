@@ -1027,6 +1027,10 @@ export class WorkflowPaneController {
   }
 
   applyWorkflowEvent(payload) {
+    if (payload?.author) {
+      this.applyAuthorEvent(payload);
+      return;
+    }
     if (!payload || !payload.run_id) return;
     const run = this.runs.find((r) => r.run_id === payload.run_id);
     if (run) {
@@ -1053,6 +1057,27 @@ export class WorkflowPaneController {
       this.renderRunList();
     }
     this.onStateChange();
+  }
+
+  applyAuthorEvent(payload) {
+    if (!this.authoring) return;
+    const el = this.$("wfAuthorProgress");
+    if (!el) return;
+    const label = el.querySelector(".xs");
+    if (!label) return;
+    const ev = payload.event || {};
+    const te = ev.tool_event || {};
+    const tool = te.name || "";
+    let text = "";
+    if (ev.type === "tool_call_start" && tool) {
+      text = `正在勘探/编写：${tool}`;
+    } else if (ev.type === "tool_call_end" && tool) {
+      const ms = typeof te.duration_ms === "number" ? `（${(te.duration_ms / 1000).toFixed(1)}s）` : "";
+      text = te.error ? `${tool} 失败：${te.error}` : `完成 ${tool}${ms}`;
+    } else if (ev.type === "progress") {
+      text = "模型思考中…";
+    }
+    if (text) label.textContent = text;
   }
 
   async refreshSingleRun(runId) {

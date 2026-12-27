@@ -37,6 +37,7 @@ const (
 	EventRunStarted  = "workflow_run_started"
 	EventRunEvent    = "workflow_event"
 	EventRunFinished = "workflow_run_finished"
+	EventAuthorEvent = "workflow_author_event"
 )
 
 const (
@@ -685,6 +686,24 @@ func (m *Manager) Author(ctx context.Context, req AuthorRequest) (*AuthorResult,
 		return nil, err
 	}
 	ctxWindow, effort, temp := m.effectiveModelParams(modelReg)
+	// Without this the nested authoring agent is a black box for minutes.
+	var lastProgress time.Time
+	authorOnEvent := func(ev agent.AgentEvent) {
+		if m.opts.OnEvent == nil {
+			return
+		}
+		switch ev.Type {
+		case agent.AgentEventToolCallStart, agent.AgentEventToolCallEnd:
+		case agent.AgentEventProgress:
+			if time.Since(lastProgress) < heartbeatThrottle {
+				return
+			}
+			lastProgress = time.Now()
+		default:
+			return
+		}
+		m.emitWire(WireEvent{Kind: EventAuthorEvent, WorkDir: wd, Payload: ev})
+	}
 	res, err := workflowauthor.Author(ctx, workflowauthor.AuthorConfig{
 		WorkDir:         wd,
 		ModelRegistry:   modelReg,
@@ -696,6 +715,7 @@ func (m *Manager) Author(ctx context.Context, req AuthorRequest) (*AuthorResult,
 		AvailableTools:  m.availableTools(),
 		OutputPath:      req.OutputPath,
 		Goal:            req.Goal,
+		OnEvent:         authorOnEvent,
 	})
 	if err != nil {
 		return nil, err
