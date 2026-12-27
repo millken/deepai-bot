@@ -668,6 +668,194 @@ async function sendMessage(mode = "reject") {
   }
 }
 
+// ---- 完成通知：页内 toast；窗口不在前台时追加系统通知 + 标题角标 ----
+const toasts = new Map();
+const notifiedSwarms = new Set();
+let unreadCount = 0;
+const baseTitle = document.title;
+const flatten = (s, max) => {
+  const t = String(s || "").replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max) + "…" : t;
+};
+
+function notify({ kind = "ok", title, body = "", key = "", onclick = null }) {
+  if (key && toasts.has(key)) {
+    clearTimeout(toasts.get(key).timer);
+    toasts.get(key).el.remove();
+    toasts.delete(key);
+  }
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.innerHTML = `<div class="toast-title">${esc(title)}</div>${body ? `<div class="toast-body">${esc(body)}</div>` : ""}<button class="toast-close" type="button" aria-label="关闭">×</button>`;
+  const dismiss = () => {
+    clearTimeout(timer);
+    el.remove();
+    if (key) toasts.delete(key);
+  };
+  const timer = setTimeout(dismiss, kind === "err" ? 12000 : 8000);
+  if (key) toasts.set(key, { el, timer });
+  el.querySelector(".toast-close").addEventListener("click", (ev) => { ev.stopPropagation(); dismiss(); });
+  el.addEventListener("click", () => { dismiss(); if (onclick) onclick(); });
+  $("toastStack").appendChild(el);
+
+  if (!pageInBackground()) return;
+  unreadCount++;
+  document.title = `(${unreadCount}) ${baseTitle}`;
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try {
+    const n = new Notification(title, { body, tag: key || undefined, requireInteraction: kind === "err" });
+    n.onclick = () => { window.focus(); n.close(); if (onclick) onclick(); };
+  } catch {}
+}
+
+// 被其它窗口遮住时 hidden 仍为 false，所以用 hasFocus 判断“不在前台”
+const pageInBackground = () => document.hidden || !document.hasFocus();
+
+// daemon 系统通知（浏览器可全关）；点击切换，长按/右键不再区分
+const daemonNotify = { enabled: false, loaded: false };
+
+function syncNotifyBtn() {
+  const btn = $("notifyToggleBtn");
+  if (!btn) return;
+  const st = "Notification" in window ? Notification.permission : "unsupported";
+  const browser = st === "granted" ? "浏览器通知已开启" : st === "denied" ? "浏览器通知已被拒绝" : "浏览器通知待授权";
+  const server = daemonNotify.loaded
+    ? (daemonNotify.enabled ? "daemon 系统通知已开启" : "daemon 系统通知已关闭")
+    : "daemon 系统通知不可用（--ephemeral）";
+  btn.textContent = daemonNotify.enabled ? "🔔" : st === "granted" ? "🔔" : "🔕";
+  btn.classList.toggle("active", daemonNotify.enabled || st === "granted");
+  btn.title = `${server} · ${browser}。点击切换 daemon 系统通知并授权浏览器通知`;
+}
+
+async function refreshDaemonNotify() {
+  try {
+    const d = await api("/v1/notify");
+    daemonNotify.enabled = !!d.enabled;
+    daemonNotify.loaded = true;
+  } catch {
+    daemonNotify.loaded = false;
+  }
+  syncNotifyBtn();
+}
+
+async function toggleNotify() {
+  await requestNotifyPermission();
+  if (!daemonNotify.loaded) { syncNotifyBtn(); return; }
+  const next = !daemonNotify.enabled;
+  try {
+    const d = await api("/v1/notify", { method: "PUT", body: JSON.stringify({ enabled: next }) });
+    daemonNotify.enabled = !!d.enabled;
+  } catch (err) {
+    alert("切换系统通知失败: " + err.message);
+  }
+  syncNotifyBtn();
+}
+
+async function requestNotifyPermission() {
+  if (!("Notification" in window) || Notification.permission !== "default") { syncNotifyBtn(); return; }
+  try { await Notification.requestPermission(); } catch {}
+  syncNotifyBtn();
+}
+
+const resetUnread = () => {
+  unreadCount = 0;
+  document.title = baseTitle;
+};
+document.addEventListener("visibilitychange", () => { if (!document.hidden) resetUnread(); });
+window.addEventListener("focus", resetUnread);
+for (const ev of ["pointerdown", "keydown"]) {
+  document.addEventListener(ev, () => {
+    if ("Notification" in window && Notification.permission === "default") requestNotifyPermission();
+  }, { capture: true });
+}
+syncNotifyBtn();
+
+const TURN_END_LABEL = { completed: "对话完成", failed: "对话失败", timed_out: "对话超时", cancelled: "对话已取消" };
+const RUN_END_LABEL = { completed: "定时任务完成", failed: "定时任务失败", timed_out: "定时任务超时", cancelled: "定时任务已取消" };
+const WF_END_LABEL = { ok: "工作流完成", error: "工作流失败", timeout: "工作流超时", stalled: "工作流停滞", memory: "工作流内存超限", cancelled: "工作流已取消" };
+const endKind = (st, okVal = "completed", warnVal = "cancelled") => (st === okVal ? "ok" : st === warnVal ? "warn" : "err");
+
+function notifyTurnEnd(e) {
+  const sess = e.session_id === state.activeSession?.id
+    ? state.activeSession
+    : state.sessions.find((s) => s.id === e.session_id);
+  const isCoord = state.swarms.some((sw) => sw.coordinator_session_id === e.session_id);
+  if (sess?.swarm_id || isCoord) return;
+  if (!pageInBackground() && sess && sess === state.activeSession) return;
+  const st = e.turn?.status || "completed";
+  notify({
+    kind: endKind(st),
+    title: `${TURN_END_LABEL[st] || "对话结束"}：${sess?.title || "未命名对话"}`,
+    body: flatten(e.turn?.error || e.turn?.final_output, 160),
+    key: `turn:${e.turn_id || `${e.session_id}:${e.seq}`}`,
+    onclick: () => openSession(e.session_id),
+  });
+}
+
+function notifyScheduleRun(e) {
+  const run = e.run || {};
+  if (!RUN_END_LABEL[run.status]) return;
+  const sch = state.schedules.find((s) => s.id === run.schedule_id);
+  notify({
+    kind: endKind(run.status),
+    title: `${RUN_END_LABEL[run.status]}：${sch?.name || run.schedule_id}`,
+    body: flatten(run.error || run.output, 160),
+    key: run.turn_id ? `turn:${run.turn_id}` : `run:${run.id}`,
+    onclick: () => { selectRailTab("schedules"); if (run.session_id) openSession(run.session_id); },
+  });
+}
+
+function notifyWorkflowRun(wf) {
+  if (!wf?.run_id || !WF_END_LABEL[wf.outcome]) return;
+  if (!pageInBackground() && workflowPane.isOpen() && workflowPane.activeTab === "runs") return;
+  notify({
+    kind: endKind(wf.outcome, "ok"),
+    title: `${WF_END_LABEL[wf.outcome]}：${wf.name || wf.short_id || wf.run_id}`,
+    body: flatten(wf.error, 160),
+    onclick: () => { selectRailTab("workflows"); workflowPane.show("runs"); workflowPane.selectRun(wf.run_id, false); },
+  });
+}
+
+function notifySwarmEnd(s, coordSessionID) {
+  if (!s?.id || notifiedSwarms.has(s.id)) return;
+  notifiedSwarms.add(s.id);
+  if (!pageInBackground() && swarmPane.isOpen() && swarmPane.snapshot?.id === s.id) return;
+  const errs = (s.members || []).filter((m) => !m.killed && m.status === "error").length;
+  notify({
+    kind: errs ? "warn" : "ok",
+    title: `蜂群完成：${s.title || s.id}`,
+    body: errs ? `${errs} 个成员出错` : "",
+    onclick: async () => {
+      if (coordSessionID) await openSession(coordSessionID);
+      workflowPane.hide();
+      await swarmPane.load(s.id, true);
+    },
+  });
+}
+
+function notifySwarmAlert(a, coordSessionID) {
+  if (!a?.text) return;
+  const swarmID = swarmPane.snapshot?.id;
+  notify({
+    kind: a.kind === "stall" ? "warn" : "err",
+    title: `蜂群告警：${a.kind || "alert"}${a.member ? ` @${a.member}` : ""}`,
+    body: flatten(a.text, 200),
+    onclick: async () => {
+      if (coordSessionID) await openSession(coordSessionID);
+      if (swarmID) { workflowPane.hide(); await swarmPane.load(swarmID, true); }
+    },
+  });
+}
+
+function selectRailTab(tab) {
+  document.querySelectorAll(".rail-tab").forEach((b) => b.classList.toggle("active", b.dataset.railTab === tab));
+  $("railChats").classList.toggle("hidden", tab !== "chats");
+  $("railSwarms").classList.toggle("hidden", tab !== "swarms");
+  $("railWorkflows").classList.toggle("hidden", tab !== "workflows");
+  $("railSchedules").classList.toggle("hidden", tab !== "schedules");
+  if (tab === "workflows") workflowPane.refreshAll();
+}
+
 function connectWS() {
   if (state.ws) try { state.ws.close(); } catch {}
   state.wsSubscribed = null;
@@ -719,6 +907,7 @@ function handleEvent(e, sub = "") {
     if (sub && sub !== "*" && state.wsGlobalSubscribed) return;
     if (e.type === "swarm_updated") {
       swarmPane.applyUpdated(e.swarm);
+      notifySwarmEnd(e.swarm, e.session_id);
       if (swarmPane.isOpen()) workflowPane.hide();
       refreshSwarms();
       if (state.activeSession && e.session_id === state.activeSession.id && e.swarm?.id) {
@@ -730,6 +919,7 @@ function handleEvent(e, sub = "") {
       swarmPane.applyMessage(e.swarm);
     } else {
       swarmPane.applyAlert(e.swarm);
+      notifySwarmAlert(e.swarm, e.session_id);
     }
     return;
   }
@@ -741,6 +931,7 @@ function handleEvent(e, sub = "") {
       workflowPane.applyWorkflowEvent(e.workflow);
     } else {
       workflowPane.applyRunFinished(e.workflow);
+      notifyWorkflowRun(e.workflow);
     }
     return;
   }
@@ -750,8 +941,10 @@ function handleEvent(e, sub = "") {
   }
   if (e.type.startsWith("schedule_")) {
     refreshSchedules();
+    if (e.type === "schedule_run_finished") notifyScheduleRun(e);
     return;
   }
+  if (e.type === "turn_end") notifyTurnEnd(e);
   if (!state.activeSession || e.session_id !== state.activeSession.id) return;
   if (state.replayTurnID && e.seq > 0 && e.seq <= state.replayMaxSeq && e.turn_id && e.turn_id !== state.replayTurnID) {
     return;
@@ -882,18 +1075,11 @@ function bindUI() {
     document.documentElement.dataset.theme = next;
     localStorage.setItem("deepai-deck-theme", next);
   });
+  $("notifyToggleBtn").addEventListener("click", toggleNotify);
   $("mobileNavBtn").addEventListener("click", () => $("navRail").classList.toggle("open"));
 
   document.querySelectorAll(".rail-tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const tab = btn.dataset.railTab;
-      document.querySelectorAll(".rail-tab").forEach((b) => b.classList.toggle("active", b === btn));
-      $("railChats").classList.toggle("hidden", tab !== "chats");
-      $("railSwarms").classList.toggle("hidden", tab !== "swarms");
-      $("railWorkflows").classList.toggle("hidden", tab !== "workflows");
-      $("railSchedules").classList.toggle("hidden", tab !== "schedules");
-      if (tab === "workflows") workflowPane.refreshAll();
-    });
+    btn.addEventListener("click", () => selectRailTab(btn.dataset.railTab));
   });
 
   $("workspaceSelect").addEventListener("change", (e) => {
@@ -993,6 +1179,8 @@ function bindUI() {
     e.target.style.height = Math.min(e.target.scrollHeight, 200) + "px";
   });
   $("composerInput").addEventListener("keydown", (e) => {
+    // keyCode 229: 部分浏览器/输入法在合成结束的回车上 isComposing 为 false
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendMessage(state.activeTurnRunning ? "steer" : "reject");
@@ -1064,6 +1252,7 @@ function bindUI() {
 async function boot() {
   try {
     await refreshBootstrap();
+    await refreshDaemonNotify();
     workflowPane.refreshAll();
     connectWS();
   } catch (err) {

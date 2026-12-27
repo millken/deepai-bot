@@ -3,13 +3,13 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>DeepAI App</title>
+  <title>DeepAI Deck</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <div id="authModal" class="modal-backdrop hidden">
     <div class="modal-card">
-      <h2>DeepAI App</h2>
+      <h2>DeepAI Deck</h2>
       <p class="muted">请输入访问令牌（运行 <code>deepai-deck token</code> 查看）。</p>
       <input id="tokenInput" type="password" placeholder="Bearer token" autocomplete="off">
       <div class="modal-actions">
@@ -23,7 +23,7 @@
       <div class="brand-bar">
         <div class="brand-title">
           <span class="brand-mark">◈</span>
-          <span>DeepAI App</span>
+          <span>DeepAI Deck</span>
         </div>
         <div class="conn-status" title="实时连接状态">
           <span id="connDot" class="dot"></span>
@@ -61,6 +61,7 @@
       </div>
 
       <div class="rail-footer">
+        <button id="notifyToggleBtn" class="btn ghost sm" title="系统通知">🔔</button>
         <button id="themeToggleBtn" class="btn ghost sm">☾ 主题</button>
         <button id="logoutBtn" class="btn ghost sm">令牌</button>
       </div>
@@ -86,7 +87,7 @@
       <div id="chatLog" class="chat-log">
         <div class="empty-hero">
           <div class="hero-mark">◈</div>
-          <h2>DeepAI App</h2>
+          <h2>DeepAI Deck</h2>
           <p class="muted">多工作区流式对话 + 异构 Swarm（deepai / claude / agy）协同工作台。</p>
           <p class="muted xs">点击下方 <b>🐝 /swarm</b> 或直接输入 <code>/swarm ...</code> 启动并发蜂群。</p>
         </div>
@@ -123,6 +124,8 @@
         </div>
       </footer>
     </main>
+
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
     <section class="swarm-pane hidden" id="swarmPane">
       <header class="swarm-header">
