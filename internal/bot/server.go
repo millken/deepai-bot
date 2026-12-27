@@ -36,7 +36,7 @@ type ServerOptions struct {
 	Manager *Manager
 	// Token is the shared secret clients send as "Authorization: Bearer
 	// <token>" (or ?token= for EventSource/WebSocket, which cannot set
-	// headers). Empty disables auth; the deepai-bot command only allows that
+	// headers). Empty disables auth; the deepai-deck command only allows that
 	// on a loopback listener.
 	Token string
 	// Schedules is the (optional) timed-task service. Nil means the feature
@@ -59,7 +59,10 @@ type ServerOptions struct {
 	InstanceID string
 	// DisableWebUI stops serving the embedded console at /.
 	DisableWebUI bool
-	Logger       *slog.Logger
+	// Notify optionally exposes GET/PUT /v1/notify for the desktop
+	// notification switch. Nil hides the endpoints.
+	Notify NotifyStore
+	Logger *slog.Logger
 }
 
 // Server is the bot's http.Handler.
@@ -196,6 +199,7 @@ func NewServer(opts ServerOptions) *Server {
 	s.mux.Handle("GET /metrics", s.auth(s.handleMetrics))
 
 	s.registerSwarmRoutes()
+	s.registerNotifyRoutes()
 	s.registerWorkflowRoutes()
 	s.registerFindingsRoutes()
 

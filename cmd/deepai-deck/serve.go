@@ -16,6 +16,7 @@ import (
 
 	"github.com/millken/deepai-deck/internal/bot"
 	"github.com/millken/deepai-deck/internal/findings"
+	"github.com/millken/deepai-deck/internal/notify"
 	"github.com/millken/deepai-deck/internal/schedule"
 	"github.com/millken/deepai-deck/internal/swarm"
 	"github.com/millken/deepai-deck/internal/wfsvc"
@@ -73,7 +74,7 @@ func newRootCmd() *cobra.Command {
 	}
 	registerServeFlags(start, &f)
 
-	root.AddCommand(serve, start, newStopCmd(), newStatusCmd(), newSwarmCmd(), newWorkflowCmd(), newFindingsCmd(), newBoardCmd(), newTokenCmd(), newSecretCmd(), &cobra.Command{
+	root.AddCommand(serve, start, newStopCmd(), newStatusCmd(), newSwarmCmd(), newWorkflowCmd(), newFindingsCmd(), newBoardCmd(), newTokenCmd(), newSecretCmd(), newNotifyCmd(), &cobra.Command{
 		Use:   "version",
 		Short: "Print the build version",
 		Run: func(cmd *cobra.Command, args []string) {
@@ -159,6 +160,12 @@ func runServe(ctx context.Context, f serveFlags) error {
 	if err != nil {
 		_ = ln.Close()
 		return err
+	}
+
+	var notifyStore *notify.Store
+	if !f.ephemeral {
+		notifyStore = startNotifier(rtCtx)
+		watchNotifyEvents(rtCtx, mgr)
 	}
 
 	if !f.ephemeral {
@@ -295,6 +302,7 @@ func runServe(ctx context.Context, f serveFlags) error {
 			InstanceID:     instanceID,
 			AllowedOrigins: f.corsOrigins,
 			DisableWebUI:   f.noWeb,
+			Notify:         notifyStore,
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return handlerCtx },
@@ -400,7 +408,7 @@ func runServe(ctx context.Context, f serveFlags) error {
 }
 
 // resolveToken picks the API token: --token, $DEEPAI_DECK_TOKEN, or the
-// persisted ~/.deepai/bot/token (created with a random value on first use).
+// persisted ~/.deepai/deck/token (created with a random value on first use).
 func resolveToken(f serveFlags) (string, error) {
 	if f.noAuth {
 		return "", nil
