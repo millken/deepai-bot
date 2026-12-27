@@ -11,9 +11,9 @@ package bot
 import (
 	"time"
 
+	"github.com/millken/deepai-deck/internal/schedule"
 	"github.com/millken/deepai/pkg/agent"
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
 	"github.com/millken/deepai/pkg/subagent"
 )
 
@@ -61,6 +61,16 @@ const (
 	// Artifact events (docs/BOT_NEXT_DESIGN.md §3.2).
 	EventArtifact EventType = "artifact"
 
+	// Swarm live events.
+	EventSwarmUpdated EventType = "swarm_updated"
+	EventSwarmMessage EventType = "swarm_message"
+	EventSwarmAlert   EventType = "swarm_alert"
+
+	// Workflow live events.
+	EventWorkflowRunStarted  EventType = "workflow_run_started"
+	EventWorkflowEvent       EventType = "workflow_event"
+	EventWorkflowRunFinished EventType = "workflow_run_finished"
+
 	// EventGap (seq 0) tells a client that events it asked for were evicted
 	// from the replay buffer or that it fell behind: reload the session
 	// transcript, then resubscribe from the session's last_seq.
@@ -81,15 +91,15 @@ type Event struct {
 	Type      EventType `json:"type"`
 	Time      time.Time `json:"time"`
 
-	Text     string               `json:"text,omitempty"`
-	Tool     *agent.ToolCallEvent `json:"tool,omitempty"`
-	Subagent *subagent.TaskEvent  `json:"subagent,omitempty"`
-	Question *Question            `json:"question,omitempty"`
-	Compact  *agent.CompactStats  `json:"compact,omitempty"`
-	Usage    *agent.Usage         `json:"usage,omitempty"`
-	Error    *agent.AgentError    `json:"error,omitempty"`
-	Turn     *TurnSummary         `json:"turn,omitempty"`
-	Session  *SessionInfo         `json:"session,omitempty"`
+	Text      string               `json:"text,omitempty"`
+	Tool      *agent.ToolCallEvent `json:"tool,omitempty"`
+	Subagent  *subagent.TaskEvent  `json:"subagent,omitempty"`
+	Question  *Question            `json:"question,omitempty"`
+	Compact   *agent.CompactStats  `json:"compact,omitempty"`
+	Usage     *agent.Usage         `json:"usage,omitempty"`
+	Error     *agent.AgentError    `json:"error,omitempty"`
+	Turn      *TurnSummary         `json:"turn,omitempty"`
+	Session   *SessionInfo         `json:"session,omitempty"`
 	Schedule  *schedule.Schedule   `json:"schedule,omitempty"`
 	Run       *schedule.Run        `json:"run,omitempty"`
 	Bot       *BotProfile          `json:"bot,omitempty"`
@@ -97,6 +107,8 @@ type Event struct {
 	Artifact  *Artifact            `json:"artifact,omitempty"`
 	SteerID   string               `json:"steer_id,omitempty"`
 	Reason    string               `json:"reason,omitempty"`
+	Swarm     any                  `json:"swarm,omitempty"`
+	Workflow  any                  `json:"workflow,omitempty"`
 }
 
 // Attachment describes a file uploaded to a session sandbox via
@@ -179,6 +191,8 @@ type SessionInfo struct {
 	BotName   string        `json:"bot_name,omitempty"`
 	Title     string        `json:"title,omitempty"`
 	Model     string        `json:"model,omitempty"`
+	WorkDir   string        `json:"work_dir,omitempty"`
+	SwarmID   string        `json:"swarm_id,omitempty"`
 	Status    SessionStatus `json:"status"`
 	TurnID    string        `json:"turn_id,omitempty"`
 	MsgCount  int           `json:"msg_count"`
@@ -212,8 +226,9 @@ type SendRequest struct {
 
 // CreateSessionRequest is the body of POST /v1/sessions.
 type CreateSessionRequest struct {
-	Title string `json:"title,omitempty"`
-	Model string `json:"model,omitempty"`
+	Title   string `json:"title,omitempty"`
+	Model   string `json:"model,omitempty"`
+	WorkDir string `json:"work_dir,omitempty"`
 }
 
 // AnswerRequest is the body of POST /v1/sessions/{id}/answer.
@@ -238,5 +253,7 @@ type Info struct {
 	DefaultBotID string       `json:"default_bot_id,omitempty"`
 	Models       []ModelInfo  `json:"models,omitempty"`
 	Bots         []BotSummary `json:"bots,omitempty"`
+	Workspaces   []string     `json:"workspaces,omitempty"`
+	SwarmDrivers []string     `json:"swarm_drivers,omitempty"`
 	StartedAt    time.Time    `json:"started_at"`
 }

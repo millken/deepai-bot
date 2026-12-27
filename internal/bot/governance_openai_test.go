@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 	"golang.org/x/net/websocket"
 	_ "modernc.org/sqlite"
 )

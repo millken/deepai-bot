@@ -14,24 +14,32 @@ import (
 type Metrics struct {
 	mu sync.Mutex
 
-	turnsTotal        map[[2]string]int64   // {bot_id, status}
-	turnDurSum        map[[2]string]float64 // {bot_id, status}
-	turnDurCount      map[[2]string]int64   // {bot_id, status}
-	tokensTotal       map[[3]string]int64   // {bot_id, model, kind}
-	toolCallsTotal    map[[3]string]int64   // {bot_id, tool, status}
-	scheduleRunsTotal map[[3]string]int64   // {bot_id, trigger, status}
-	scheduleLagSum    float64
-	scheduleLagCount  int64
+	turnsTotal                map[[2]string]int64   // {bot_id, status}
+	turnDurSum                map[[2]string]float64 // {bot_id, status}
+	turnDurCount              map[[2]string]int64   // {bot_id, status}
+	tokensTotal               map[[3]string]int64   // {bot_id, model, kind}
+	toolCallsTotal            map[[3]string]int64   // {bot_id, tool, status}
+	scheduleRunsTotal         map[[3]string]int64   // {bot_id, trigger, status}
+	scheduleLagSum            float64
+	scheduleLagCount          int64
+	findingsActionTotal       map[string]int64    // {action}
+	findingsRecordedTotal     map[[2]string]int64 // {source, axis}
+	findingsDroppedTotal      map[string]int64    // {reason}
+	findingsObserverRunsTotal map[string]int64    // {status}
 }
 
 func NewMetrics() *Metrics {
 	return &Metrics{
-		turnsTotal:        map[[2]string]int64{},
-		turnDurSum:        map[[2]string]float64{},
-		turnDurCount:      map[[2]string]int64{},
-		tokensTotal:       map[[3]string]int64{},
-		toolCallsTotal:    map[[3]string]int64{},
-		scheduleRunsTotal: map[[3]string]int64{},
+		turnsTotal:                map[[2]string]int64{},
+		turnDurSum:                map[[2]string]float64{},
+		turnDurCount:              map[[2]string]int64{},
+		tokensTotal:               map[[3]string]int64{},
+		toolCallsTotal:            map[[3]string]int64{},
+		scheduleRunsTotal:         map[[3]string]int64{},
+		findingsActionTotal:       map[string]int64{},
+		findingsRecordedTotal:     map[[2]string]int64{},
+		findingsDroppedTotal:      map[string]int64{},
+		findingsObserverRunsTotal: map[string]int64{},
 	}
 }
 
@@ -93,6 +101,42 @@ func (m *Metrics) ObserveScheduleLag(lag time.Duration) {
 	m.mu.Lock()
 	m.scheduleLagSum += sec
 	m.scheduleLagCount++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) RecordFinding(source, axis string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.findingsRecordedTotal[[2]string{source, axis}]++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) RecordDropped(reason string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.findingsDroppedTotal[reason]++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) RecordObserverRun(status string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.findingsObserverRunsTotal[status]++
+	m.mu.Unlock()
+}
+
+func (m *Metrics) RecordAction(action string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.findingsActionTotal[action]++
 	m.mu.Unlock()
 }
 
@@ -165,6 +209,30 @@ func (m *Metrics) WritePrometheus(w http.ResponseWriter, mgr *Manager) {
 	b.WriteString("# TYPE deepai_bot_schedule_lag_seconds summary\n")
 	fmt.Fprintf(&b, "deepai_bot_schedule_lag_seconds_sum %.6f\n", m.scheduleLagSum)
 	fmt.Fprintf(&b, "deepai_bot_schedule_lag_seconds_count %d\n", m.scheduleLagCount)
+
+	b.WriteString("# HELP deepai_findings_action_total User actions taken on project findings.\n")
+	b.WriteString("# TYPE deepai_findings_action_total counter\n")
+	for _, action := range sortedKeys(m.findingsActionTotal) {
+		fmt.Fprintf(&b, "deepai_findings_action_total{action=%q} %d\n", action, m.findingsActionTotal[action])
+	}
+
+	b.WriteString("# HELP deepai_findings_recorded_total Findings recorded by source and axis.\n")
+	b.WriteString("# TYPE deepai_findings_recorded_total counter\n")
+	for _, k := range sortedKeys2(m.findingsRecordedTotal) {
+		fmt.Fprintf(&b, "deepai_findings_recorded_total{source=%q,axis=%q} %d\n", k[0], k[1], m.findingsRecordedTotal[k])
+	}
+
+	b.WriteString("# HELP deepai_findings_dropped_total Findings events or observer jobs dropped by reason.\n")
+	b.WriteString("# TYPE deepai_findings_dropped_total counter\n")
+	for _, reason := range sortedKeys(m.findingsDroppedTotal) {
+		fmt.Fprintf(&b, "deepai_findings_dropped_total{reason=%q} %d\n", reason, m.findingsDroppedTotal[reason])
+	}
+
+	b.WriteString("# HELP deepai_findings_observer_runs_total Background findings observer runs by status.\n")
+	b.WriteString("# TYPE deepai_findings_observer_runs_total counter\n")
+	for _, status := range sortedKeys(m.findingsObserverRunsTotal) {
+		fmt.Fprintf(&b, "deepai_findings_observer_runs_total{status=%q} %d\n", status, m.findingsObserverRunsTotal[status])
+	}
 	m.mu.Unlock()
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")

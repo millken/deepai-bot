@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 )
 
 // REST + WebSocket adapters for timed tasks. All responses carry the

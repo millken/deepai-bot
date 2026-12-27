@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/bot"
+	"github.com/millken/deepai-deck/internal/bot"
 )
 
 const (

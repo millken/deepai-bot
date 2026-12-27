@@ -15,12 +15,13 @@ import (
 // MemoryStore is a non-persistent Store, BotStore and BotRegistry used by
 // tests and by `deepai-bot serve --ephemeral`.
 type MemoryStore struct {
-	mu       sync.Mutex
-	bots     map[string]BotProfile
-	sessions map[string]*models.Session
-	messages map[string][]models.Message
-	cwd      map[string]string
-	botID    map[string]string
+	mu              sync.Mutex
+	bots            map[string]BotProfile
+	sessions        map[string]*models.Session
+	messages        map[string][]models.Message
+	cwd             map[string]string
+	botID           map[string]string
+	disableFindings map[string]bool
 }
 
 // NewMemoryStore returns a MemoryStore seeded with the system default bot.
@@ -36,10 +37,11 @@ func NewMemoryStore() *MemoryStore {
 				UpdatedAt: now,
 			},
 		},
-		sessions: map[string]*models.Session{},
-		messages: map[string][]models.Message{},
-		cwd:      map[string]string{},
-		botID:    map[string]string{},
+		sessions:        map[string]*models.Session{},
+		messages:        map[string][]models.Message{},
+		cwd:             map[string]string{},
+		botID:           map[string]string{},
+		disableFindings: map[string]bool{},
 	}
 }
 
@@ -162,6 +164,52 @@ func (s *MemoryStore) LoadMessages(id string) ([]models.Message, error) {
 	return append([]models.Message(nil), s.messages[id]...), nil
 }
 
+func (s *MemoryStore) MaxMessageSeq(sessionID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.messages[sessionID]), nil
+}
+
+func (s *MemoryStore) LoadMessagesRange(ctx context.Context, sessionID string, startSeq, endSeq int) ([]models.Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if startSeq <= 0 || endSeq < startSeq {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	msgs := s.messages[sessionID]
+	if startSeq > len(msgs) {
+		return nil, nil
+	}
+	lo := startSeq - 1
+	hi := min(endSeq, len(msgs))
+	return append([]models.Message(nil), msgs[lo:hi]...), nil
+}
+
+func (s *MemoryStore) SetSessionDisableFindings(id string, v bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[id]; !ok {
+		return fmt.Errorf("session %s not found", id)
+	}
+	if s.disableFindings == nil {
+		s.disableFindings = map[string]bool{}
+	}
+	s.disableFindings[id] = v
+	return nil
+}
+
+func (s *MemoryStore) GetSessionDisableFindings(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.sessions[id]; !ok {
+		return false, fmt.Errorf("session %s not found", id)
+	}
+	return s.disableFindings[id], nil
+}
+
 func (s *MemoryStore) AppendMessage(sessionID string, msg models.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -249,6 +297,7 @@ func (s *MemoryStore) DeleteBotCascade(botID string) error {
 			delete(s.messages, id)
 			delete(s.cwd, id)
 			delete(s.botID, id)
+			delete(s.disableFindings, id)
 		}
 	}
 	delete(s.bots, target)
@@ -276,5 +325,6 @@ func (s *MemoryStore) Delete(id string) error {
 	delete(s.messages, id)
 	delete(s.cwd, id)
 	delete(s.botID, id)
+	delete(s.disableFindings, id)
 	return nil
 }

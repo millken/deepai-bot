@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/bot"
+	"github.com/millken/deepai-deck/internal/bot"
 )
 
 // TelegramConfig configures the Telegram Long Polling adapter (no public IP required).

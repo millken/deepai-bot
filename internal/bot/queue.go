@@ -37,13 +37,15 @@ var (
 // QueuedMessage is one pending follow-up message waiting in a session's FIFO
 // queue (docs/BOT_NEXT_DESIGN.md §2.2).
 type QueuedMessage struct {
-	ID               string                `json:"id"`
-	Content          string                `json:"content"`
-	Model            string                `json:"model,omitempty"`
-	Images           []models.MessageImage `json:"images,omitempty"`
-	Metadata         map[string]string     `json:"metadata,omitempty"`
-	DisableSelfTrain bool                  `json:"-"`
-	CreatedAt        time.Time             `json:"created_at"`
+	ID                       string                `json:"id"`
+	Content                  string                `json:"content"`
+	Model                    string                `json:"model,omitempty"`
+	Images                   []models.MessageImage `json:"images,omitempty"`
+	Metadata                 map[string]string     `json:"metadata,omitempty"`
+	DisableSelfTrain         bool                  `json:"-"`
+	DisableFindings          bool                  `json:"-"`
+	transientDisableFindings bool
+	CreatedAt                time.Time `json:"created_at"`
 }
 
 // SendResult describes the outcome of Submit / SubmitForBot across reject,
@@ -172,6 +174,14 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 		return nil, ErrEmptyMessage
 	}
 	model := strings.TrimSpace(req.Model)
+	if model == "" && (strings.HasPrefix(strings.ToLower(content), "/swarm ") || strings.EqualFold(content, "/swarm")) {
+		if sm := m.Swarm(); sm != nil {
+			swID := sm.SwarmIDForSession(id)
+			if cm := sm.EffectiveConfig(swID).CoordinatorModel; cm != "" && m.opts.Runtime.HasModel(cm) {
+				model = cm
+			}
+		}
+	}
 	if model != "" && !m.opts.Runtime.HasModel(model) {
 		return nil, fmt.Errorf("%w: %s", ErrUnknownModel, model)
 	}
@@ -253,13 +263,15 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 				return nil, ErrQueueFull
 			}
 			item := QueuedMessage{
-				ID:               "q_" + randomHex(6),
-				Content:          resolvedContent,
-				Model:            model,
-				Images:           resolvedImages,
-				Metadata:         attMeta,
-				DisableSelfTrain: opts.DisableSelfTrain,
-				CreatedAt:        time.Now().UTC(),
+				ID:                       "q_" + randomHex(6),
+				Content:                  resolvedContent,
+				Model:                    model,
+				Images:                   resolvedImages,
+				Metadata:                 attMeta,
+				DisableSelfTrain:         opts.DisableSelfTrain,
+				DisableFindings:          opts.DisableFindings,
+				transientDisableFindings: opts.transientDisableFindings,
+				CreatedAt:                time.Now().UTC(),
 			}
 			s.queue = append(s.queue, item)
 			pos := len(s.queue)
@@ -287,13 +299,15 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 				return nil, ErrQueueFull
 			}
 			item := QueuedMessage{
-				ID:               "q_" + randomHex(6),
-				Content:          resolvedContent,
-				Model:            model,
-				Images:           resolvedImages,
-				Metadata:         attMeta,
-				DisableSelfTrain: opts.DisableSelfTrain,
-				CreatedAt:        time.Now().UTC(),
+				ID:                       "q_" + randomHex(6),
+				Content:                  resolvedContent,
+				Model:                    model,
+				Images:                   resolvedImages,
+				Metadata:                 attMeta,
+				DisableSelfTrain:         opts.DisableSelfTrain,
+				DisableFindings:          opts.DisableFindings,
+				transientDisableFindings: opts.transientDisableFindings,
+				CreatedAt:                time.Now().UTC(),
 			}
 			s.queue = append(s.queue, item)
 			pos := len(s.queue)
@@ -469,7 +483,11 @@ func (m *Manager) startNextQueued(s *session) {
 	}
 	item := s.queue[0]
 	s.queue = s.queue[1:]
-	launch, err := m.prepareTurnLocked(s, profile, item.Content, item.Model, item.Images, item.Metadata, SendOptions{DisableSelfTrain: item.DisableSelfTrain})
+	launch, err := m.prepareTurnLocked(s, profile, item.Content, item.Model, item.Images, item.Metadata, SendOptions{
+		DisableSelfTrain:         item.DisableSelfTrain,
+		DisableFindings:          item.DisableFindings,
+		transientDisableFindings: item.transientDisableFindings,
+	})
 	if err != nil {
 		// Re-queue at front so user input isn't silently dropped on transient lock/conv error.
 		s.queue = append([]QueuedMessage{item}, s.queue...)

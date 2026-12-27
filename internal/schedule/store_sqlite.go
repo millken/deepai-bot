@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
   tool_calls INTEGER NOT NULL DEFAULT 0,
   prompt_override TEXT,
   chain_depth INTEGER NOT NULL DEFAULT 0,
+  work_dir TEXT NOT NULL DEFAULT '',
+  disable_findings INTEGER NOT NULL DEFAULT 0,
   UNIQUE(schedule_id, slot),
   UNIQUE(schedule_id, request_id)
 );
@@ -111,6 +113,12 @@ func (s *SQLiteStore) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureColumn(ctx, "schedule_runs", "chain_depth", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn(ctx, "schedule_runs", "work_dir", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn(ctx, "schedule_runs", "disable_findings", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_schedules_workdir_bot_next ON schedules(work_dir, bot_id, state, next_run_at)`); err != nil {
@@ -157,9 +165,9 @@ func (s *SQLiteStore) ensureColumn(ctx context.Context, table, col, def string) 
 	return nil
 }
 
-// backfillLegacyWorkDir assigns pre-v2 schedules (work_dir = '') to their
+// backfillLegacyWorkDir assigns pre-v2 schedules (work_dir = ”) to their
 // session's cwd when a sessions table exists and has a non-empty cwd.
-// Sessionless legacy schedules are left with work_dir = '' rather than being
+// Sessionless legacy schedules are left with work_dir = ” rather than being
 // blindly claimed by whichever repo calls Migrate first, and are logged as a
 // warning so operators can explicitly claim or clean them up.
 func (s *SQLiteStore) backfillLegacyWorkDir(ctx context.Context) error {
@@ -382,14 +390,14 @@ func (s *SQLiteStore) InsertRun(ctx context.Context, r Run) error {
 		  (id, schedule_id, seq, trigger, slot, scheduled_for, request_id, coalesced,
 		   queued_reason, queue_deadline, started_at, ended_at, session_id, turn_id,
 		   status, auto_answers, cancel_requested_at, output, error, error_code, usage_json, tool_calls,
-		   prompt_override, chain_depth)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		   prompt_override, chain_depth, work_dir, disable_findings)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ScheduleID, r.Seq, string(r.Trigger), msPtr(r.Slot), ms(r.ScheduledFor),
 		nullableString(r.RequestID), r.Coalesced, nullableString(r.QueuedReason),
 		msPtr(r.QueueDeadline), msPtr(r.StartedAt), msPtr(r.EndedAt), nullableString(r.SessionID),
 		nullableString(r.TurnID), string(r.Status), r.AutoAnswers, msPtr(r.CancelRequestedAt),
 		nullableString(r.Output), nullableString(r.Error), nullableString(r.ErrorCode),
-		nullableJSON(r.Usage), r.ToolCalls, nullableString(r.PromptOverride), r.ChainDepth)
+		nullableJSON(r.Usage), r.ToolCalls, nullableString(r.PromptOverride), r.ChainDepth, r.WorkDir, boolInt(r.DisableFindings))
 	if err != nil {
 		return conflictErr(err, "run "+r.ID)
 	}
@@ -401,13 +409,13 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, r Run) error {
 		UPDATE schedule_runs SET schedule_id=?, seq=?, trigger=?, slot=?, scheduled_for=?,
 		  request_id=?, coalesced=?, queued_reason=?, queue_deadline=?, started_at=?, ended_at=?,
 		  session_id=?, turn_id=?, status=?, auto_answers=?, cancel_requested_at=?, output=?,
-		  error=?, error_code=?, usage_json=?, tool_calls=?, prompt_override=?, chain_depth=? WHERE id=?`,
+		  error=?, error_code=?, usage_json=?, tool_calls=?, prompt_override=?, chain_depth=?, work_dir=?, disable_findings=? WHERE id=?`,
 		r.ScheduleID, r.Seq, string(r.Trigger), msPtr(r.Slot), ms(r.ScheduledFor),
 		nullableString(r.RequestID), r.Coalesced, nullableString(r.QueuedReason),
 		msPtr(r.QueueDeadline), msPtr(r.StartedAt), msPtr(r.EndedAt), nullableString(r.SessionID),
 		nullableString(r.TurnID), string(r.Status), r.AutoAnswers, msPtr(r.CancelRequestedAt),
 		nullableString(r.Output), nullableString(r.Error), nullableString(r.ErrorCode),
-		nullableJSON(r.Usage), r.ToolCalls, nullableString(r.PromptOverride), r.ChainDepth, r.ID)
+		nullableJSON(r.Usage), r.ToolCalls, nullableString(r.PromptOverride), r.ChainDepth, r.WorkDir, boolInt(r.DisableFindings), r.ID)
 	if err != nil {
 		return err
 	}
@@ -430,22 +438,23 @@ func (s *SQLiteStore) GetRun(ctx context.Context, id string) (Run, error) {
 const runColumns = `id, schedule_id, seq, trigger, slot, scheduled_for, request_id, coalesced,
   queued_reason, queue_deadline, started_at, ended_at, session_id, turn_id, status,
   auto_answers, cancel_requested_at, output, error, error_code, usage_json, tool_calls,
-  prompt_override, chain_depth`
+  prompt_override, chain_depth, work_dir, disable_findings`
 
 const runColumnsQualified = `r.id, r.schedule_id, r.seq, r.trigger, r.slot, r.scheduled_for, r.request_id, r.coalesced,
   r.queued_reason, r.queue_deadline, r.started_at, r.ended_at, r.session_id, r.turn_id, r.status,
   r.auto_answers, r.cancel_requested_at, r.output, r.error, r.error_code, r.usage_json, r.tool_calls,
-  r.prompt_override, r.chain_depth`
+  r.prompt_override, r.chain_depth, r.work_dir, r.disable_findings`
 
 func scanRun(row rowScanner) (Run, error) {
 	var r Run
 	var requestID, queuedReason, sessionID, turnID, output, errText, errCode, usageJSON, promptOverride sql.NullString
 	var slot, queueDeadline, startedAt, endedAt, cancelAt sql.NullInt64
 	var scheduledFor int64
+	var disableFindings int
 	if err := row.Scan(&r.ID, &r.ScheduleID, &r.Seq, &r.Trigger, &slot, &scheduledFor,
 		&requestID, &r.Coalesced, &queuedReason, &queueDeadline, &startedAt, &endedAt,
 		&sessionID, &turnID, &r.Status, &r.AutoAnswers, &cancelAt, &output, &errText,
-		&errCode, &usageJSON, &r.ToolCalls, &promptOverride, &r.ChainDepth); err != nil {
+		&errCode, &usageJSON, &r.ToolCalls, &promptOverride, &r.ChainDepth, &r.WorkDir, &disableFindings); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Run{}, fmt.Errorf("%w: run", ErrNotFound)
 		}
@@ -457,6 +466,7 @@ func scanRun(row rowScanner) (Run, error) {
 	r.ScheduledFor = mustTime(scheduledFor)
 	r.RequestID, r.QueuedReason, r.SessionID, r.TurnID = requestID.String, queuedReason.String, sessionID.String, turnID.String
 	r.Output, r.Error, r.ErrorCode, r.PromptOverride = output.String, errText.String, errCode.String, promptOverride.String
+	r.DisableFindings = disableFindings != 0
 	if usageJSON.Valid && usageJSON.String != "" {
 		_ = json.Unmarshal([]byte(usageJSON.String), &r.Usage)
 	}
@@ -632,4 +642,11 @@ func nullableJSON(v any) any {
 		return nil
 	}
 	return jsonString(v)
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }

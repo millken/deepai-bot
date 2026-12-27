@@ -269,7 +269,7 @@ func handleHTTPRequestTool(ctx context.Context, call models.ToolCall) (models.To
 		}
 	}
 	finalHeaders := http.Header{}
-	finalHeaders.Set("User-Agent", "deepai-bot/1.0")
+	finalHeaders.Set("User-Agent", "deepai-deck/1.0")
 	for k, rawV := range mergedHeaders {
 		ev, err := expand(rawV)
 		if err != nil {

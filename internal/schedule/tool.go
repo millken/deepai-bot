@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/millken/deepai-deck/internal/findings"
 	"github.com/millken/deepai/pkg/models"
 	"github.com/millken/deepai/pkg/tools"
 )
@@ -98,7 +99,7 @@ func runToolAction(ctx context.Context, svc *Service, args map[string]any) (map[
 		"timezone":  cfg.ConfiguredTimezone(),
 	}
 	if svc.Mode() == "standby" {
-		result["note"] = "任务已保存，将由另一个 deepai-bot 实例执行"
+		result["note"] = "任务已保存，将由另一个 deepai-deck 实例执行"
 	}
 
 	callerBot := strings.TrimSpace(BotIDFromContext(ctx))
@@ -145,6 +146,7 @@ func runToolAction(ctx context.Context, svc *Service, args map[string]any) (map[
 			}
 			in.Trigger = v.Trigger
 		}
+		in.Options.DisableFindings = in.Options.DisableFindings || findings.DisableFindingsFromContext(ctx)
 		sch, err := svc.Create(ctx, in)
 		if err != nil {
 			return nil, err

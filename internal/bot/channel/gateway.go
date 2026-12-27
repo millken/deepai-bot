@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/bot"
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/bot"
+	"github.com/millken/deepai-deck/internal/schedule"
 )
 
 // GatewayOptions configures the IM Channel Gateway.
@@ -696,7 +696,7 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, ra registeredAdapter, 
 				return true, false
 			}
 			if len(list) == 0 {
-				_, _ = ra.adapter.SendText(ctx, dst, fmt.Sprintf("Bot「%s」尚未配置密钥。\n推荐本地安全录入：deepai-bot secret set --bot %s <NAME>\n或私聊：/secret set <NAME> <VALUE>", curBot, curBot))
+				_, _ = ra.adapter.SendText(ctx, dst, fmt.Sprintf("Bot「%s」尚未配置密钥。\n推荐本地安全录入：deepai-deck secret set --bot %s <NAME>\n或私聊：/secret set <NAME> <VALUE>", curBot, curBot))
 				return true, true
 			}
 			names := make([]string, 0, len(list))
@@ -718,7 +718,7 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, ra registeredAdapter, 
 			rest := strings.TrimSpace(strings.TrimPrefix(arg, parts[0]))
 			nameEnd := strings.IndexAny(rest, " \t")
 			if nameEnd <= 0 {
-				_, _ = ra.adapter.SendText(ctx, dst, fmt.Sprintf("用法：/secret set <NAME> <VALUE>（更推荐使用 CLI：deepai-bot secret set --bot %s <NAME>）", curBot))
+				_, _ = ra.adapter.SendText(ctx, dst, fmt.Sprintf("用法：/secret set <NAME> <VALUE>（更推荐使用 CLI：deepai-deck secret set --bot %s <NAME>）", curBot))
 				return true, true
 			}
 			secName := strings.TrimSpace(rest[:nameEnd])
@@ -735,9 +735,9 @@ func (g *Gateway) handleSlashCommand(ctx context.Context, ra registeredAdapter, 
 				Target:  meta.Name,
 				Outcome: "ok",
 			})
-			historyNote := fmt.Sprintf("请手动删除上方含明文的聊天记录；生产环境推荐使用 CLI：deepai-bot secret set --bot %s %s", meta.BotID, meta.Name)
+			historyNote := fmt.Sprintf("请手动删除上方含明文的聊天记录；生产环境推荐使用 CLI：deepai-deck secret set --bot %s %s", meta.BotID, meta.Name)
 			if deleted {
-				historyNote = fmt.Sprintf("已自动请求撤回含明文的命令消息；更高安全要求请优先使用 CLI：deepai-bot secret set --bot %s %s", meta.BotID, meta.Name)
+				historyNote = fmt.Sprintf("已自动请求撤回含明文的命令消息；更高安全要求请优先使用 CLI：deepai-deck secret set --bot %s %s", meta.BotID, meta.Name)
 			}
 			_, _ = ra.adapter.SendText(ctx, dst, fmt.Sprintf("已为 Bot「%s」加密保存密钥 %s（未写入模型上下文，可通过 {{secret:%s}} 安全调用）。\n%s", meta.BotID, meta.Name, meta.Name, historyNote))
 			return true, true

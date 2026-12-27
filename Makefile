@@ -2,11 +2,11 @@
 
 build:
 	mkdir -p bin
-	go build -o ./bin/deepai-bot ./cmd/deepai-bot
+	go build -o ./bin/deepai-deck ./cmd/deepai-deck
 
 install: build
 	mkdir -p ~/.local/bin
-	install -m 755 ./bin/deepai-bot ~/.local/bin/deepai-bot
+	install -m 755 ./bin/deepai-deck ~/.local/bin/deepai-deck
 
 test:
-	go test ./...
+	go test -race ./...

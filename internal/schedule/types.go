@@ -256,6 +256,7 @@ type Options struct {
 	MaxToolCalls    int        `json:"max_tool_calls,omitempty"`
 	AutoAnswers     int        `json:"max_auto_answers,omitempty"`
 	ToolAllowlist   []string   `json:"tool_allowlist,omitempty"`
+	DisableFindings bool       `json:"disable_findings,omitempty"`
 }
 
 // CreatedBy records who asked for the task.
@@ -295,6 +296,11 @@ type Run struct {
 	PromptOverride string `json:"prompt_override,omitempty"`
 	// ChainDepth tracks cascade depth for task chains (capped at MaxChainDepth).
 	ChainDepth int `json:"chain_depth,omitempty"`
+	// WorkDir snapshots the owning schedule's workspace for lock-free observers.
+	WorkDir string `json:"work_dir,omitempty"`
+	// DisableFindings records whether this run (directly or via TriggerChain)
+	// suppresses findings collection.
+	DisableFindings bool `json:"disable_findings,omitempty"`
 }
 
 // Clone copies a Run including pointer fields.

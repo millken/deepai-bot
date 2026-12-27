@@ -6,13 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/millken/deepai-deck/internal/findings"
+	"github.com/millken/deepai-deck/internal/schedule"
+	"github.com/millken/deepai-deck/internal/wfsvc"
 	"github.com/millken/deepai/pkg/hook"
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai/pkg/workflow"
 )
 
 // AttachSchedule wires a schedule.Service into a Manager: global events flow
@@ -184,6 +188,20 @@ func (o *scheduleObserver) RunChanged(run schedule.Run) {
 	}
 	if run.Status.Terminal() {
 		o.m.metrics.ObserveScheduleRun(effectiveBotID(botID), string(run.Trigger), string(run.Status))
+		if tap := o.m.FindingsTap(); tap != nil {
+			tap.OnScheduleFinished(findings.EventRef{
+				Plane:           findings.PlaneSchedule,
+				BotID:           effectiveBotID(botID),
+				WorkDir:         run.WorkDir,
+				SessionID:       run.SessionID,
+				TurnID:          run.TurnID,
+				RunID:           run.ID,
+				ScheduleStatus:  string(run.Status),
+				AutoAnswers:     run.AutoAnswers,
+				DisableFindings: run.DisableFindings,
+				OccurredAt:      time.Now().UTC(),
+			})
+		}
 	}
 
 	if run.Status.Terminal() && o.m.opts.Hook != nil && o.svc != nil {
@@ -319,8 +337,10 @@ type ScheduleDispatcher struct {
 // Dispatcher needs it to remember the exact TurnID and why a run was cancelled
 // (replace vs client); answer_timeout failures are recorded on the turn's own hooks.
 type scheduledRun struct {
-	turnID       string
-	cancelReason schedule.CancelReason
+	turnID         string
+	workflowRunID  string
+	workflowCancel func(runID string) error
+	cancelReason   schedule.CancelReason
 }
 
 // NewScheduleDispatcher builds a Dispatcher over a Manager.
@@ -341,6 +361,15 @@ func (d *ScheduleDispatcher) Fire(ctx context.Context, sch schedule.Schedule, ru
 	if !profile.Enabled || d.m.IsBotDeleting(botID) {
 		return "", "", schedule.ErrBotDisabled
 	}
+	rawPrompt := strings.TrimSpace(sch.Prompt)
+	if strings.TrimSpace(run.PromptOverride) != "" {
+		rawPrompt = strings.TrimSpace(run.PromptOverride)
+	}
+	if wf := d.m.Workflow(); wf != nil {
+		if spec, isWF, parseErr := parseWorkflowCommand(rawPrompt); isWF {
+			return d.fireWorkflow(ctx, wf, sch, run, spec, parseErr)
+		}
+	}
 	sessionID, err := d.resolveSession(sch, run)
 	if err != nil {
 		if errors.Is(err, ErrBotDisabled) {
@@ -352,13 +381,16 @@ func (d *ScheduleDispatcher) Fire(ctx context.Context, sch schedule.Schedule, ru
 	hooks := newScheduleQuestionHooks(d, d.svc, sch, run, sessionID)
 	content := scheduledMessage(sch, run)
 	req := SendRequest{Content: content, Model: sch.Options.Model}
+	effectiveDisable := run.DisableFindings || sch.Options.DisableFindings
 	opts := SendOptions{
-		ScheduleID:    sch.ID,
-		RunID:         run.ID,
-		Timeout:       timeout,
-		MaxToolCalls:  sch.Options.MaxToolCalls,
-		ToolAllowlist: sch.Options.ToolAllowlist,
-		Hooks:         hooks,
+		ScheduleID:               sch.ID,
+		RunID:                    run.ID,
+		Timeout:                  timeout,
+		MaxToolCalls:             sch.Options.MaxToolCalls,
+		ToolAllowlist:            sch.Options.ToolAllowlist,
+		DisableFindings:          effectiveDisable,
+		transientDisableFindings: !sch.Options.DisableFindings,
+		Hooks:                    hooks,
 		Metadata: map[string]string{
 			"schedule_id": sch.ID,
 			"run_id":      run.ID,
@@ -456,18 +488,32 @@ func runTimeout(s string) time.Duration {
 // the turn_end callback above. The source is recorded on turn_end so the Run
 // can distinguish a user cancellation from a shutdown or an overlap replace.
 func (d *ScheduleDispatcher) Cancel(run schedule.Run, reason schedule.CancelReason) error {
+	d.mu.Lock()
+	sr := d.active[run.ID]
+	if sr != nil {
+		sr.cancelReason = reason
+	}
+	var wfRunID string
+	var wfCancel func(string) error
+	if sr != nil && sr.workflowRunID != "" {
+		wfRunID = sr.workflowRunID
+		wfCancel = sr.workflowCancel
+	}
+	turnID := strings.TrimSpace(run.TurnID)
+	if sr != nil && turnID == "" {
+		turnID = sr.turnID
+	}
+	d.mu.Unlock()
+
+	if wfRunID != "" && wfCancel != nil {
+		if err := wfCancel(wfRunID); err != nil && !errors.Is(err, wfsvc.ErrRunNotFound) {
+			return err
+		}
+		return nil
+	}
 	if run.SessionID == "" {
 		return nil
 	}
-	turnID := strings.TrimSpace(run.TurnID)
-	d.mu.Lock()
-	if sr := d.active[run.ID]; sr != nil {
-		sr.cancelReason = reason
-		if turnID == "" {
-			turnID = sr.turnID
-		}
-	}
-	d.mu.Unlock()
 	if turnID == "" {
 		return nil
 	}
@@ -483,6 +529,318 @@ func (d *ScheduleDispatcher) Cancel(run schedule.Run, reason schedule.CancelReas
 		return nil
 	}
 	return err
+}
+
+type workflowCommandSpec struct {
+	name        string
+	args        map[string]string
+	dryRun      bool
+	model       string
+	concurrency int
+	timeout     time.Duration
+	workDir     string
+}
+
+func parseWorkflowCommand(prompt string) (workflowCommandSpec, bool, error) {
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed != "/workflow run" && !strings.HasPrefix(trimmed, "/workflow run ") && !strings.HasPrefix(trimmed, "/workflow run\t") {
+		return workflowCommandSpec{}, false, nil
+	}
+	tokens, err := splitShellArgs(strings.TrimSpace(strings.TrimPrefix(trimmed, "/workflow run")))
+	if err != nil {
+		return workflowCommandSpec{}, true, fmt.Errorf("parse /workflow run command: %w", err)
+	}
+	spec := workflowCommandSpec{args: map[string]string{}}
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch {
+		case tok == "--dry-run":
+			spec.dryRun = true
+		case strings.HasPrefix(tok, "--dry-run="):
+			b, berr := strconv.ParseBool(strings.TrimPrefix(tok, "--dry-run="))
+			if berr != nil {
+				return spec, true, fmt.Errorf("invalid --dry-run value: %w", berr)
+			}
+			spec.dryRun = b
+		case tok == "--model":
+			if i+1 >= len(tokens) {
+				return spec, true, errors.New("--model requires a value")
+			}
+			i++
+			spec.model = tokens[i]
+		case strings.HasPrefix(tok, "--model="):
+			spec.model = strings.TrimPrefix(tok, "--model=")
+		case tok == "--concurrency":
+			if i+1 >= len(tokens) {
+				return spec, true, errors.New("--concurrency requires a value")
+			}
+			i++
+			n, nerr := strconv.Atoi(tokens[i])
+			if nerr != nil || n < 1 {
+				return spec, true, fmt.Errorf("invalid --concurrency value %q", tokens[i])
+			}
+			spec.concurrency = n
+		case strings.HasPrefix(tok, "--concurrency="):
+			val := strings.TrimPrefix(tok, "--concurrency=")
+			n, nerr := strconv.Atoi(val)
+			if nerr != nil || n < 1 {
+				return spec, true, fmt.Errorf("invalid --concurrency value %q", val)
+			}
+			spec.concurrency = n
+		case tok == "--timeout":
+			if i+1 >= len(tokens) {
+				return spec, true, errors.New("--timeout requires a value")
+			}
+			i++
+			dur, derr := time.ParseDuration(tokens[i])
+			if derr != nil || dur <= 0 {
+				return spec, true, fmt.Errorf("invalid --timeout value %q", tokens[i])
+			}
+			spec.timeout = dur
+		case strings.HasPrefix(tok, "--timeout="):
+			val := strings.TrimPrefix(tok, "--timeout=")
+			dur, derr := time.ParseDuration(val)
+			if derr != nil || dur <= 0 {
+				return spec, true, fmt.Errorf("invalid --timeout value %q", val)
+			}
+			spec.timeout = dur
+		case tok == "--workdir":
+			if i+1 >= len(tokens) {
+				return spec, true, errors.New("--workdir requires a value")
+			}
+			i++
+			spec.workDir = tokens[i]
+		case strings.HasPrefix(tok, "--workdir="):
+			spec.workDir = strings.TrimPrefix(tok, "--workdir=")
+		case strings.HasPrefix(tok, "--"):
+			return spec, true, fmt.Errorf("unknown flag %q in /workflow run", tok)
+		case spec.name == "":
+			spec.name = tok
+		default:
+			k, v, ok := strings.Cut(tok, "=")
+			if !ok || strings.TrimSpace(k) == "" {
+				return spec, true, fmt.Errorf("expected key=val argument, got %q", tok)
+			}
+			spec.args[strings.TrimSpace(k)] = v
+		}
+	}
+	if spec.name == "" {
+		return spec, true, errors.New("/workflow run requires a workflow name")
+	}
+	return spec, true, nil
+}
+
+func splitShellArgs(input string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote rune
+	escaped := false
+
+	for _, r := range input {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			inToken = true
+			continue
+		}
+		if r == '\\' && quote != '\'' {
+			escaped = true
+			inToken = true
+			continue
+		}
+		if quote != 0 {
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			continue
+		}
+		switch r {
+		case '"', '\'':
+			quote = r
+			inToken = true
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if escaped {
+		return nil, errors.New("dangling escape character")
+	}
+	if quote != 0 {
+		return nil, errors.New("unterminated quote")
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+func (d *ScheduleDispatcher) fireWorkflow(ctx context.Context, wf *wfsvc.Manager, sch schedule.Schedule, run schedule.Run, spec workflowCommandSpec, parseErr error) (string, string, error) {
+	if parseErr != nil {
+		return "", "", parseErr
+	}
+	workDir := firstNonEmpty(spec.workDir, sch.WorkDir, d.m.opts.WorkDir)
+	timeout := spec.timeout
+	if timeout <= 0 {
+		timeout = runTimeout(sch.Options.Timeout)
+	}
+	timeoutSeconds := int(timeout.Seconds())
+	if timeout > 0 && timeoutSeconds == 0 {
+		timeoutSeconds = 1
+	}
+
+	rv, err := wf.StartRun(ctx, wfsvc.RunRequest{
+		WorkDir:         workDir,
+		Name:            spec.name,
+		Args:            spec.args,
+		DryRun:          spec.dryRun,
+		Concurrency:     spec.concurrency,
+		TimeoutSeconds:  timeoutSeconds,
+		Model:           spec.model,
+		TriggerSource:   "schedule",
+		DisableFindings: run.DisableFindings || sch.Options.DisableFindings,
+	})
+	if err != nil {
+		return "", "", err
+	}
+
+	sr := &scheduledRun{
+		workflowRunID:  rv.RunID,
+		workflowCancel: wf.CancelRun,
+	}
+	d.mu.Lock()
+	d.active[run.ID] = sr
+	d.mu.Unlock()
+
+	d.wg.Go(func() {
+		defer func() {
+			d.mu.Lock()
+			delete(d.active, run.ID)
+			d.mu.Unlock()
+		}()
+		runCtx, cancelRun := context.WithTimeout(d.m.baseCtx, timeout)
+		defer cancelRun()
+
+		finalView, werr := wf.WaitRun(runCtx, rv.RunID)
+		if werr != nil {
+			_ = wf.CancelRun(rv.RunID)
+			d.mu.Lock()
+			reason := sr.cancelReason
+			d.mu.Unlock()
+			out := workflowWaitErrOutcome(rv.RunID, werr, d.m.Closing(), reason, timeout)
+			if _, ferr := d.svc.FinishRun(context.Background(), run.ID, out); ferr != nil {
+				d.log.Warn("bot: finish scheduled workflow run", "run", run.ID, "workflow_run", rv.RunID, "err", ferr)
+			}
+			return
+		}
+		d.mu.Lock()
+		reason := sr.cancelReason
+		d.mu.Unlock()
+		out := outcomeFromWorkflow(finalView, d.m.Closing(), reason, timeout)
+		if _, ferr := d.svc.FinishRun(context.Background(), run.ID, out); ferr != nil {
+			d.log.Warn("bot: finish scheduled workflow run", "run", run.ID, "workflow_run", rv.RunID, "err", ferr)
+		}
+	})
+	return "", rv.RunID, nil
+}
+
+func workflowWaitErrOutcome(wfRunID string, err error, closing bool, reason schedule.CancelReason, timeout time.Duration) schedule.Outcome {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return schedule.Outcome{
+			Status:    schedule.RunTimedOut,
+			ErrorCode: "timed_out",
+			Error:     fmt.Sprintf("workflow %s exceeded %s", wfRunID, timeout),
+		}
+	case closing:
+		return schedule.Outcome{
+			Status:    schedule.RunFailed,
+			ErrorCode: "bot_shutdown",
+			Error:     "bot shut down while the workflow run was active",
+		}
+	case reason == schedule.CancelReplaced:
+		return schedule.Outcome{
+			Status:    schedule.RunCancelled,
+			ErrorCode: "replaced",
+			Error:     "replaced by a newer run",
+		}
+	case errors.Is(err, context.Canceled):
+		return schedule.Outcome{
+			Status:    schedule.RunCancelled,
+			ErrorCode: "cancelled",
+			Error:     fmt.Sprintf("workflow %s cancelled", wfRunID),
+		}
+	default:
+		return schedule.Outcome{
+			Status:    schedule.RunFailed,
+			ErrorCode: "workflow_error",
+			Error:     err.Error(),
+		}
+	}
+}
+
+func outcomeFromWorkflow(v *wfsvc.RunView, closing bool, reason schedule.CancelReason, timeout time.Duration) schedule.Outcome {
+	if v == nil {
+		return schedule.Outcome{Status: schedule.RunFailed, ErrorCode: "missing_summary", Error: "workflow ended without a summary"}
+	}
+	var summaryParts []string
+	summaryParts = append(summaryParts, fmt.Sprintf("workflow run %s (%s)", v.RunID, v.Outcome))
+	if v.DurationMS > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("duration=%dms", v.DurationMS))
+	}
+	if v.TotalTokens > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("tokens=%d", v.TotalTokens))
+	}
+	if v.PrimaryArtifact != "" {
+		summaryParts = append(summaryParts, fmt.Sprintf("artifact=%s", v.PrimaryArtifact))
+	}
+	out := schedule.Outcome{
+		Output:    strings.Join(summaryParts, " · "),
+		Error:     v.Error,
+		ToolCalls: int(v.AgentCalls + v.WorldCalls),
+		Usage: map[string]any{
+			"prompt_tokens":     v.PromptTokens,
+			"completion_tokens": v.CompletionTokens,
+			"total_tokens":      v.TotalTokens,
+			"agent_calls":       v.AgentCalls,
+			"world_calls":       v.WorldCalls,
+		},
+	}
+	switch v.Outcome {
+	case workflow.OutcomeOK:
+		out.Status = schedule.RunCompleted
+	case workflow.OutcomeCancelled:
+		switch {
+		case closing:
+			out.Status, out.ErrorCode = schedule.RunFailed, "bot_shutdown"
+			out.Error = "bot shut down while the workflow run was active"
+		case reason == schedule.CancelReplaced:
+			out.Status, out.ErrorCode = schedule.RunCancelled, "replaced"
+			out.Error = "replaced by a newer run"
+		default:
+			out.Status, out.ErrorCode = schedule.RunCancelled, "cancelled"
+		}
+	case workflow.OutcomeTimeout:
+		out.Status, out.ErrorCode = schedule.RunTimedOut, "timed_out"
+		if out.Error == "" {
+			out.Error = "run exceeded " + timeout.String()
+		}
+	default:
+		out.Status, out.ErrorCode = schedule.RunFailed, string(v.Outcome)
+		if out.Error == "" {
+			out.Error = fmt.Sprintf("workflow ended with outcome %s", v.Outcome)
+		}
+	}
+	return out
 }
 
 // Wait lets shutdown drain the turn_end and async run_end notification

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 )
 
 // PR #43 round-3 M1: a run queued as session_busy must start when the

@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/millken/deepai/pkg/agent"
-	"github.com/millken/deepai-bot/internal/bot"
+	"github.com/millken/deepai-deck/internal/bot"
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 	_ "modernc.org/sqlite"
 )
 

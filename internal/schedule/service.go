@@ -638,6 +638,7 @@ func (s *Service) RunNow(ctx context.Context, id, requestID string) (Run, error)
 	r := Run{
 		ID: newID("run_"), ScheduleID: id, Seq: s.nextSeqLocked(ctx, id),
 		Trigger: FireManual, ScheduledFor: now, RequestID: requestID, Status: RunPending,
+		WorkDir: v.WorkDir, DisableFindings: v.Options.DisableFindings,
 	}
 	active := s.activeRunsLocked(ctx, id)
 	if len(active) > 0 {
@@ -683,6 +684,7 @@ func (s *Service) Skip(ctx context.Context, id string) (Run, error) {
 		ID: newID("run_"), ScheduleID: id, Seq: s.nextSeqLocked(ctx, id),
 		Trigger: FireSkip, Slot: slot, ScheduledFor: *slot,
 		Status: RunSkipped, ErrorCode: "user_skip", EndedAt: &now,
+		WorkDir: v.WorkDir, DisableFindings: v.Options.DisableFindings,
 	}
 	if err := s.insertRunLocked(ctx, r); err != nil {
 		return Run{}, err
@@ -869,6 +871,7 @@ func (s *Service) FireSlot(ctx context.Context, id string, slot time.Time) error
 			ID: newID("run_"), ScheduleID: id, Seq: s.nextSeqLocked(ctx, id),
 			Trigger: FireTimer, Slot: &slot, ScheduledFor: slot,
 			Status: RunSkipped, ErrorCode: "limit_exceeded", EndedAt: &now,
+			WorkDir: v.WorkDir, DisableFindings: v.Options.DisableFindings,
 		}
 		if insErr := s.insertRunLocked(ctx, limitRun); insErr != nil && !errors.Is(insErr, ErrConflict) {
 			s.log.Warn("schedule: record limit_exceeded run", "schedule", id, "err", insErr)
@@ -882,6 +885,7 @@ func (s *Service) FireSlot(ctx context.Context, id string, slot time.Time) error
 	r := Run{
 		ID: newID("run_"), ScheduleID: id, Seq: s.nextSeqLocked(ctx, id),
 		Trigger: FireTimer, Slot: &slot, ScheduledFor: slot, Status: RunPending,
+		WorkDir: v.WorkDir, DisableFindings: v.Options.DisableFindings,
 	}
 	if err := s.insertRunLocked(ctx, r); err != nil {
 		if errors.Is(err, ErrConflict) {
@@ -1057,6 +1061,7 @@ func (s *Service) recoverWithGrace(ctx context.Context, leaseTTL time.Duration) 
 					ID: newID("run_"), ScheduleID: v.ID, Seq: s.nextSeqLocked(ctx, v.ID),
 					Trigger: FireMisfire, Slot: &last, ScheduledFor: last, Coalesced: count - 1,
 					Status: RunPending, QueueDeadline: timePtr(now.Add(s.timeoutOf(v))),
+					WorkDir: v.WorkDir, DisableFindings: v.Options.DisableFindings,
 				}
 				if err := s.insertRunLocked(ctx, r); err != nil && !errors.Is(err, ErrConflict) {
 					return err
@@ -1070,6 +1075,7 @@ func (s *Service) recoverWithGrace(ctx context.Context, leaseTTL time.Duration) 
 					ID: newID("run_"), ScheduleID: v.ID, Seq: s.nextSeqLocked(ctx, v.ID),
 					Trigger: FireTimer, Slot: &last, ScheduledFor: last, Coalesced: count - 1,
 					Status: RunMissed, ErrorCode: errCode, EndedAt: &now,
+					WorkDir: v.WorkDir, DisableFindings: v.Options.DisableFindings,
 				}
 				if err := s.insertRunLocked(ctx, r); err != nil && !errors.Is(err, ErrConflict) {
 					return err
@@ -1552,6 +1558,9 @@ func (s *Service) requireMutable(ctx context.Context, id string) (Schedule, erro
 }
 
 func (s *Service) insertRunLocked(ctx context.Context, r Run) error {
+	if r.WorkDir == "" {
+		r.WorkDir = s.cfg.WorkDir
+	}
 	if err := s.store.InsertRun(ctx, r); err != nil {
 		return err
 	}

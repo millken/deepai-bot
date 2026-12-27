@@ -16,7 +16,7 @@ import (
 	"github.com/millken/deepai/pkg/agent"
 	"github.com/millken/deepai/pkg/llm"
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 	"github.com/millken/deepai/pkg/tools"
 	"golang.org/x/net/websocket"
 )

@@ -128,14 +128,14 @@ func (s *Server) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	var data []oaiModel
 	if p.AllowsBot(DefaultBotID) {
 		for _, m := range info.Models {
-			data = append(data, oaiModel{ID: m.Name, Object: "model", Created: now, OwnedBy: "deepai-bot"})
+			data = append(data, oaiModel{ID: m.Name, Object: "model", Created: now, OwnedBy: "deepai-deck"})
 		}
 	}
 	for _, b := range info.Bots {
 		if !b.Enabled || !p.AllowsBot(b.ID) {
 			continue
 		}
-		data = append(data, oaiModel{ID: "bot:" + b.ID, Object: "model", Created: now, OwnedBy: "deepai-bot"})
+		data = append(data, oaiModel{ID: "bot:" + b.ID, Object: "model", Created: now, OwnedBy: "deepai-deck"})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }

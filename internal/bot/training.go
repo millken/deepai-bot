@@ -156,7 +156,7 @@ func checkSelfTrainingAllowed(ctx context.Context) (botTurnEnv, error) {
 	}
 	env, ok := botTurnEnvFromContext(ctx)
 	if !ok {
-		return botTurnEnv{}, errors.New("bot training context is unavailable outside deepai-bot")
+		return botTurnEnv{}, errors.New("bot training context is unavailable outside deepai-deck")
 	}
 	if env.disableSelfTrain || env.extensions.DisableSelfTrain {
 		return botTurnEnv{}, fmt.Errorf("self-training is disabled for this turn or bot %q", effectiveBotID(env.botID))

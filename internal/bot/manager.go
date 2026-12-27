@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -13,12 +14,16 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/millken/deepai-deck/internal/findings"
+	"github.com/millken/deepai-deck/internal/schedule"
+	"github.com/millken/deepai-deck/internal/swarm"
+	"github.com/millken/deepai-deck/internal/wfsvc"
 	"github.com/millken/deepai/pkg/agent"
 	"github.com/millken/deepai/pkg/hook"
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
 	"github.com/millken/deepai/pkg/tools"
 )
 
@@ -52,10 +57,13 @@ type Options struct {
 	// BotDataDir is the root directory for per-bot state on disk (e.g.
 	// ~/.deepai/bot/bots/<bot_id>/skills/); cleaned up on DeleteBot.
 	BotDataDir string
-	// WorkDir is recorded on created sessions (the store's cwd column) and
-	// scopes the Manager to them: sessions from other directories are
-	// neither listed nor opened (ErrNotFound). Empty disables scoping.
+	// WorkDir is the default directory recorded on created sessions. When
+	// MultiWorkspace is false (default), it also scopes List/Load to sessions
+	// from that directory.
 	WorkDir string
+	// MultiWorkspace lets one resident Manager host sessions across multiple
+	// working directories (each session keeps its own canonical cwd).
+	MultiWorkspace bool
 	// UploadBaseDir is the fallback root directory for per-session uploaded
 	// attachments when Conversation does not implement SandboxConversation.
 	UploadBaseDir string
@@ -69,8 +77,78 @@ type Options struct {
 	// TurnTimeout bounds one turn. 0 means no limit beyond Cancel.
 	TurnTimeout time.Duration
 	// Hook is an optional outbound notification emitter (pkg/hook).
-	Hook   hook.Emitter
-	Logger *slog.Logger
+	Hook hook.Emitter
+	// FindingsTap optionally receives lightweight scalar settlement envelopes.
+	FindingsTap FindingsTap
+	Logger      *slog.Logger
+}
+
+// FindingsTap receives lightweight scalar settlement envelopes without blocking
+// foreground turn, swarm, workflow, or schedule execution paths.
+type FindingsTap interface {
+	OnTurnSettled(ev findings.EventRef)
+	OnSwarmEvent(ev findings.EventRef)
+	OnWorkflowFinished(ev findings.EventRef)
+	OnScheduleFinished(ev findings.EventRef)
+}
+
+type sessionFindingsStore interface {
+	SetSessionDisableFindings(id string, v bool) error
+	GetSessionDisableFindings(id string) (bool, error)
+}
+
+type messageSeqStore interface {
+	MaxMessageSeq(sessionID string) (int, error)
+}
+
+// SetFindingsService attaches the findings service so HTTP routes and hot-path
+// settlement taps use it when Options.FindingsTap is unset.
+func (m *Manager) SetFindingsService(svc *findings.Service) {
+	if m == nil {
+		return
+	}
+	m.findings.Store(svc)
+}
+
+// Findings returns the attached findings.Service (may be nil).
+func (m *Manager) Findings() *findings.Service {
+	if m == nil {
+		return nil
+	}
+	return m.findings.Load()
+}
+
+// FindingsTap returns the optional findings tap configured on this Manager.
+func (m *Manager) FindingsTap() FindingsTap {
+	if m == nil {
+		return nil
+	}
+	if m.opts.FindingsTap != nil {
+		return m.opts.FindingsTap
+	}
+	if svc := m.findings.Load(); svc != nil {
+		return svc
+	}
+	return nil
+}
+
+func (m *Manager) sessionDisableFindings(id string) bool {
+	m.mu.Lock()
+	s := m.sessions[id]
+	m.mu.Unlock()
+	if s != nil {
+		s.mu.Lock()
+		df := s.disableFindings
+		s.mu.Unlock()
+		return df
+	}
+	if sfs, ok := m.opts.Store.(sessionFindingsStore); ok {
+		df, err := sfs.GetSessionDisableFindings(id)
+		if err == nil {
+			return df
+		}
+	}
+	return false
 }
 
 // Manager owns the bot's sessions. It is safe for concurrent use; every
@@ -100,43 +178,58 @@ type Manager struct {
 	stopJan      chan struct{}
 	metrics      *Metrics
 	audit        *AuditLogger
+	workspaces   []string
+	swarm        *swarm.Manager
+	workflow     *wfsvc.Manager
+	findings     atomic.Pointer[findings.Service]
 }
 
 type session struct {
 	id    string
 	botID string
 
-	mu             sync.Mutex
-	title          string
-	model          string
-	createdAt      time.Time
-	updatedAt      time.Time
-	messages       []models.Message
-	conv           Conversation
-	turn           *activeTurn
-	queue          []QueuedMessage
-	attachments    map[string]Attachment
-	artifacts      map[string]Artifact
-	uploadBytes    int64
-	ownedUploadDir string
-	lastUsed       time.Time
-	evicted        bool
-	bus            *bus
+	mu              sync.Mutex
+	title           string
+	model           string
+	workDir         string
+	swarmID         string
+	disableFindings bool
+	createdAt       time.Time
+	updatedAt       time.Time
+	messages        []models.Message
+	conv            Conversation
+	turn            *activeTurn
+	queue           []QueuedMessage
+	attachments     map[string]Attachment
+	artifacts       map[string]Artifact
+	uploadBytes     int64
+	ownedUploadDir  string
+	lastUsed        time.Time
+	evicted         bool
+	bus             *bus
 }
 
 type activeTurn struct {
-	id               string
-	cancel           context.CancelFunc
-	clock            *turnClock
-	hooks            turnHooks
-	maxToolCalls     int
-	botProfile       BotProfile
-	toolAllowlist    []string
-	disableSelfTrain bool
-	steer            *steerBuffer
-	done             chan struct{}
-	summary          *TurnSummary
-	questions        map[string]*pendingQuestion
+	id                       string
+	cancel                   context.CancelFunc
+	clock                    *turnClock
+	hooks                    turnHooks
+	maxToolCalls             int
+	botProfile               BotProfile
+	toolAllowlist            []string
+	disableSelfTrain         bool
+	disableFindings          bool
+	transientDisableFindings bool
+	msgSeqStart              int
+	workDir                  string
+	writeRoot                string
+	extraTools               []models.Tool
+	systemPromptExtra        string
+	nonInteractive           bool
+	steer                    *steerBuffer
+	done                     chan struct{}
+	summary                  *TurnSummary
+	questions                map[string]*pendingQuestion
 }
 
 type pendingQuestion struct {
@@ -262,7 +355,11 @@ func (m *Manager) decBotTurn(botID string) {
 func (m *Manager) Info() Info {
 	info := m.opts.Runtime.Info()
 	if info.Name == "" {
-		info.Name = "deepai-bot"
+		info.Name = "deepai-deck"
+	}
+	info.Workspaces = m.Workspaces()
+	if m.Swarm() != nil {
+		info.SwarmDrivers = append([]string{swarm.DriverDeepAI}, swarm.AvailableCLIDrivers()...)
 	}
 	if info.WorkDir == "" {
 		info.WorkDir = m.opts.WorkDir
@@ -763,10 +860,22 @@ func (m *Manager) CreateSessionForBot(botID string, req CreateSessionRequest) (S
 	}
 	m.mu.Unlock()
 
+	workDir := m.opts.WorkDir
+	if reqWD := strings.TrimSpace(req.WorkDir); reqWD != "" {
+		canon, wdErr := validateWorkspaceDir(reqWD)
+		if wdErr != nil {
+			return SessionInfo{}, wdErr
+		}
+		if !m.opts.MultiWorkspace && m.opts.WorkDir != "" && canon != canonicalDir(m.opts.WorkDir) {
+			return SessionInfo{}, fmt.Errorf("%w: %s", ErrForbiddenPath, reqWD)
+		}
+		workDir = canon
+		_, _ = m.AddWorkspace(workDir)
+	}
 	createOpts := models.CreateOpts{
 		Title:  strings.TrimSpace(req.Title),
 		Model:  model,
-		CWD:    m.opts.WorkDir,
+		CWD:    workDir,
 		Source: SessionSource,
 	}
 	var rec *models.Session
@@ -787,6 +896,7 @@ func (m *Manager) CreateSessionForBot(botID string, req CreateSessionRequest) (S
 		botID:     botID,
 		title:     rec.Title,
 		model:     model,
+		workDir:   workDir,
 		createdAt: orNow(rec.CreatedAt, now),
 		updatedAt: orNow(rec.UpdatedAt, now),
 		lastUsed:  now,
@@ -818,6 +928,12 @@ func (m *Manager) ListSessions(limit int) ([]SessionInfo, error) {
 
 // ListSessionsForBot merges the store's recent sessions for botID with live state.
 func (m *Manager) ListSessionsForBot(botID string, limit int) ([]SessionInfo, error) {
+	return m.ListSessionsFiltered(botID, "", limit)
+}
+
+// ListSessionsFiltered lists sessions for botID, optionally scoped to workDir
+// (when MultiWorkspace is enabled, an empty workDir lists across all workspaces).
+func (m *Manager) ListSessionsFiltered(botID, workDir string, limit int) ([]SessionInfo, error) {
 	botID = effectiveBotID(botID)
 	profile, err := m.bots.GetBot(context.Background(), botID)
 	if err != nil {
@@ -826,11 +942,18 @@ func (m *Manager) ListSessionsForBot(botID string, limit int) ([]SessionInfo, er
 	if limit <= 0 {
 		limit = 50
 	}
+	filterCWD := m.opts.WorkDir
+	if m.opts.MultiWorkspace {
+		filterCWD = ""
+	}
+	if wd := strings.TrimSpace(workDir); wd != "" {
+		filterCWD = canonicalDir(wd)
+	}
 	var metas []models.SessionMeta
 	if bs, ok := m.opts.Store.(BotStore); ok {
-		metas, err = bs.ListRecentForBot(botID, m.opts.WorkDir, limit)
+		metas, err = bs.ListRecentForBot(botID, filterCWD, limit)
 	} else {
-		metas, err = m.opts.Store.ListRecentInDir(m.opts.WorkDir, limit)
+		metas, err = m.opts.Store.ListRecentInDir(filterCWD, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -841,11 +964,21 @@ func (m *Manager) ListSessionsForBot(botID string, limit int) ([]SessionInfo, er
 		s := m.sessions[meta.ID]
 		m.mu.Unlock()
 		if s != nil {
-			out = append(out, m.sessionInfoWithBotName(s, profile.Name))
+			info := m.sessionInfoWithBotName(s, profile.Name)
+			if info.SwarmID == "" {
+				if sm := m.Swarm(); sm != nil {
+					info.SwarmID = sm.SwarmIDForSession(meta.ID)
+				}
+			}
+			out = append(out, info)
 			continue
 		}
+		var swID string
+		if sm := m.Swarm(); sm != nil {
+			swID = sm.SwarmIDForSession(meta.ID)
+		}
 		out = append(out, SessionInfo{
-			ID: meta.ID, BotID: botID, BotName: profile.Name, Title: meta.Title, Status: SessionIdle, MsgCount: meta.MsgCount,
+			ID: meta.ID, BotID: botID, BotName: profile.Name, Title: meta.Title, WorkDir: meta.CWD, SwarmID: swID, Status: SessionIdle, MsgCount: meta.MsgCount,
 			CreatedAt: meta.CreatedAt, UpdatedAt: meta.UpdatedAt,
 		})
 	}
@@ -973,6 +1106,15 @@ type SendOptions struct {
 	// DisableSelfTrain suppresses save_bot_skill and update_bot_persona for
 	// this turn (used by IM channel adapters unless explicitly opted in).
 	DisableSelfTrain bool
+	// DisableFindings suppresses findings collection for this turn and all
+	// derived work spawned from it.
+	DisableFindings          bool
+	transientDisableFindings bool
+	WorkDir                  string
+	WriteRoot                string
+	ExtraTools               []models.Tool
+	SystemPromptExtra        string
+	NonInteractive           bool
 	// Hooks observes questions; scheduled turns use it for waiting_input /
 	// answer_timeout. It is deliberately unexported: transports must not set it.
 	Hooks turnHooks
@@ -1040,18 +1182,34 @@ func (m *Manager) prepareTurnLocked(s *session, profile BotProfile, content, mod
 	}
 	ctx, clock := newTurnClock(m.baseCtx, budget)
 	t := &activeTurn{
-		id:               "turn_" + randomHex(6),
-		cancel:           clock.cancelPlain,
-		clock:            clock,
-		hooks:            opts.Hooks,
-		maxToolCalls:     opts.MaxToolCalls,
-		botProfile:       profile.Clone(),
-		toolAllowlist:    append([]string(nil), opts.ToolAllowlist...),
-		disableSelfTrain: opts.DisableSelfTrain,
-		steer:            newSteerBuffer(),
-		done:             make(chan struct{}),
-		questions:        map[string]*pendingQuestion{},
+		id:                       "turn_" + randomHex(6),
+		cancel:                   clock.cancelPlain,
+		clock:                    clock,
+		hooks:                    opts.Hooks,
+		maxToolCalls:             opts.MaxToolCalls,
+		botProfile:               profile.Clone(),
+		toolAllowlist:            append([]string(nil), opts.ToolAllowlist...),
+		disableSelfTrain:         opts.DisableSelfTrain,
+		disableFindings:          s.disableFindings || opts.DisableFindings,
+		transientDisableFindings: opts.transientDisableFindings && !s.disableFindings,
+		workDir:                  cmp.Or(strings.TrimSpace(opts.WorkDir), s.workDir),
+		writeRoot:                opts.WriteRoot,
+		extraTools:               opts.ExtraTools,
+		systemPromptExtra:        opts.SystemPromptExtra,
+		nonInteractive:           opts.NonInteractive,
+		steer:                    newSteerBuffer(),
+		done:                     make(chan struct{}),
+		questions:                map[string]*pendingQuestion{},
 	}
+	if opts.DisableFindings && !opts.transientDisableFindings && !s.disableFindings {
+		s.disableFindings = true
+		if sfs, ok := m.opts.Store.(sessionFindingsStore); ok {
+			if err := sfs.SetSessionDisableFindings(s.id, true); err != nil {
+				m.log.Warn("bot: persist session disable_findings", "session", s.id, "err", err)
+			}
+		}
+	}
+	ctx = findings.WithDisableFindings(ctx, t.disableFindings)
 	ctx = tools.WithScheduleRun(ctx, opts.ScheduleID, opts.RunID)
 	ctx = tools.WithTurnID(ctx, t.id)
 	if opts.Hooks != nil {
@@ -1080,6 +1238,10 @@ func (m *Manager) prepareTurnLocked(s *session, profile BotProfile, content, mod
 	}
 	if err := m.opts.Store.AppendMessage(s.id, userMsg); err != nil {
 		m.log.Warn("bot: persist user message", "session", s.id, "err", err)
+	} else if ss, ok := m.opts.Store.(messageSeqStore); ok {
+		if seq, serr := ss.MaxMessageSeq(s.id); serr == nil {
+			t.msgSeqStart = seq
+		}
 	}
 	s.messages = append(s.messages, userMsg)
 	return preparedTurn{
@@ -1343,6 +1505,21 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 				}
 				s.mu.Unlock()
 				closeDone()
+				if tap := m.FindingsTap(); tap != nil {
+					tap.OnTurnSettled(findings.EventRef{
+						Plane:           findings.PlaneChat,
+						BotID:           botID,
+						WorkDir:         t.workDir,
+						SessionID:       s.id,
+						TurnID:          t.id,
+						MsgSeqStart:     t.msgSeqStart,
+						MsgSeqEnd:       t.msgSeqStart,
+						Model:           model,
+						TurnStatus:      string(summary.Status),
+						DisableFindings: t.disableFindings,
+						OccurredAt:      summary.EndedAt,
+					})
+				}
 			}
 		} else {
 			stopRefreshOnce()
@@ -1353,6 +1530,7 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 	s.bus.publish(startEvt)
 	m.global.publish(startEvt)
 
+	var hadSteer atomic.Bool
 	// Publishing under s.mu orders every turn event before the s.turn = nil
 	// below, so nothing a Runtime emits late (e.g. from an abandoned run)
 	// can appear after this turn's turn_end.
@@ -1360,11 +1538,14 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 		evt.BotID = botID
 		evt.SessionID = s.id
 		evt.TurnID = t.id
+		published := false
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if s.turn == t {
 			if evt.Type == EventToolCallEnd && evt.Tool != nil {
 				m.metrics.ObserveToolCall(botID, evt.Tool.Name, string(evt.Tool.Status))
+			}
+			if evt.Type == EventSteerApplied {
+				hadSteer.Store(true)
 			}
 			if evt.Type == EventArtifact && evt.Artifact != nil && evt.Artifact.ID != "" {
 				if s.artifacts == nil {
@@ -1373,6 +1554,25 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 				s.artifacts[evt.Artifact.ID] = *evt.Artifact
 			}
 			s.bus.publish(evt)
+			published = true
+		}
+		s.mu.Unlock()
+		if !published {
+			return
+		}
+		if sm := m.Swarm(); sm != nil {
+			if swID := sm.SwarmIDForSession(s.id); swID != "" {
+				switch evt.Type {
+				case EventProgress:
+					sm.SetCoordinatorState(swID, swarm.StatusWorking, "thinking...")
+				case EventToolCallStart:
+					if evt.Tool != nil {
+						sm.SetCoordinatorState(swID, swarm.StatusWorking, formatToolActivity(evt.Tool))
+					}
+				case EventTextDelta:
+					sm.SetCoordinatorState(swID, swarm.StatusWorking, "writing response...")
+				}
+			}
 		}
 	}
 	out, runErr := func() (res *TurnOutput, err error) {
@@ -1383,6 +1583,31 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 				err = fmt.Errorf("turn panic: %v", rec)
 			}
 		}()
+		extraTools := t.extraTools
+		promptExtra := t.systemPromptExtra
+		if sm := m.Swarm(); sm != nil {
+			lastContent := ""
+			if len(history) > 0 {
+				lastContent = history[len(history)-1].Content
+			}
+			swTools, swPrompt, swID := sm.SessionTurnHook(botID, s.id, t.workDir, lastContent, t.disableFindings)
+			if len(swTools) > 0 {
+				extraTools = append(append([]models.Tool(nil), extraTools...), swTools...)
+			}
+			if swPrompt != "" {
+				promptExtra = joinPromptSections(promptExtra, swPrompt)
+			}
+			if swID != "" {
+				s.mu.Lock()
+				s.swarmID = swID
+				s.mu.Unlock()
+			}
+		}
+		if wf := m.Workflow(); wf != nil {
+			if wfTools := wf.Tools(t.workDir); len(wfTools) > 0 {
+				extraTools = append(append([]models.Tool(nil), extraTools...), wfTools...)
+			}
+		}
 		return conv.RunTurn(ctx, TurnInput{
 			SessionID:         s.id,
 			TurnID:            t.id,
@@ -1393,14 +1618,30 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 			Steer:             t.steer,
 			MaxToolCalls:      t.maxToolCalls,
 			BotID:             effectiveBotID(t.botProfile.ID),
-			SystemPromptExtra: t.botProfile.Instructions,
+			SystemPromptExtra: joinPromptSections(t.botProfile.Instructions, promptExtra),
 			MemoryUserID:      "bot:" + effectiveBotID(t.botProfile.ID),
 			BotToolAllowlist:  t.botProfile.ToolAllowlist,
 			ToolAllowlist:     t.toolAllowlist,
 			Extensions:        t.botProfile.Extensions.Clone(),
 			DisableSelfTrain:  t.disableSelfTrain,
+			DisableFindings:   t.disableFindings,
+			WorkDir:           t.workDir,
+			WriteRoot:         t.writeRoot,
+			ExtraTools:        extraTools,
+			NonInteractive:    t.nonInteractive,
 		})
 	}()
+	if sm := m.Swarm(); sm != nil {
+		if swID := sm.SwarmIDForSession(s.id); swID != "" {
+			s.mu.Lock()
+			s.swarmID = swID
+			s.mu.Unlock()
+			sm.SetCoordinatorState(swID, swarm.StatusWaiting, "")
+			if runErr == nil && out != nil && strings.TrimSpace(out.FinalOutput) != "" {
+				sm.CompleteIfIdle(swID)
+			}
+		}
+	}
 	if t.hooks != nil {
 		t.hooks.TurnEnded()
 	}
@@ -1434,13 +1675,36 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 		summary.Error = runErr.Error()
 	}
 
+	msgSeqStart := t.msgSeqStart
+	msgSeqEnd := msgSeqStart
 	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if out != nil && len(out.Messages) >= len(history) {
-			for _, msg := range out.Messages[len(history):] {
+			newMsgs := out.Messages[len(history):]
+			ss, isSeqStore := m.opts.Store.(messageSeqStore)
+			var beforeSeq int
+			var haveBefore bool
+			if isSeqStore && len(newMsgs) > 0 && msgSeqStart == 0 {
+				if seq, err := ss.MaxMessageSeq(s.id); err == nil {
+					beforeSeq = seq
+					haveBefore = true
+				}
+			}
+			appended := 0
+			for _, msg := range newMsgs {
 				if err := m.opts.Store.AppendMessage(s.id, msg); err != nil {
 					m.log.Warn("bot: persist message", "session", s.id, "err", err)
+					continue
+				}
+				appended++
+			}
+			if isSeqStore && appended > 0 {
+				if seq, err := ss.MaxMessageSeq(s.id); err == nil && seq > 0 {
+					msgSeqEnd = seq
+					if msgSeqStart == 0 && haveBefore && beforeSeq < seq {
+						msgSeqStart = beforeSeq + 1
+					}
 				}
 			}
 			s.messages = out.Messages
@@ -1488,11 +1752,13 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 				now := time.Now().UTC()
 				for _, st := range unconsumedSteers {
 					item := QueuedMessage{
-						ID:               "q_" + randomHex(6),
-						Content:          st.Content,
-						Images:           st.Images,
-						DisableSelfTrain: t.disableSelfTrain,
-						CreatedAt:        now,
+						ID:                       "q_" + randomHex(6),
+						Content:                  st.Content,
+						Images:                   st.Images,
+						DisableSelfTrain:         t.disableSelfTrain,
+						DisableFindings:          t.disableFindings,
+						transientDisableFindings: t.transientDisableFindings,
+						CreatedAt:                now,
 					}
 					promoted = append(promoted, item)
 					cp := item
@@ -1527,6 +1793,42 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 				Message:   msg,
 			})
 		}()
+	}
+	if tap := m.FindingsTap(); tap != nil {
+		var sideHint bool
+		if out != nil && len(out.Messages) > len(history) {
+			for _, msg := range out.Messages[len(history):] {
+				if msg.Role == models.RoleAI && findings.DetectSideHint(msg.Content) {
+					sideHint = true
+					break
+				}
+			}
+		}
+		var metrics []findings.ToolMetricSummary
+		if out != nil && len(out.ToolMetrics) > 0 {
+			limit := min(len(out.ToolMetrics), findings.MaxEventMetrics)
+			metrics = make([]findings.ToolMetricSummary, limit)
+			for i := range limit {
+				metrics[i] = findings.SummarizeToolMetric(out.ToolMetrics[i])
+			}
+		}
+		tap.OnTurnSettled(findings.EventRef{
+			Plane:           findings.PlaneChat,
+			BotID:           botID,
+			WorkDir:         t.workDir,
+			SessionID:       s.id,
+			TurnID:          t.id,
+			MsgSeqStart:     msgSeqStart,
+			MsgSeqEnd:       msgSeqEnd,
+			Model:           model,
+			TurnStatus:      string(summary.Status),
+			CancelSource:    summary.CancelSource,
+			HadSteer:        hadSteer.Load(),
+			SideHintLikely:  sideHint,
+			Metrics:         metrics,
+			DisableFindings: t.disableFindings,
+			OccurredAt:      summary.EndedAt,
+		})
 	}
 	afterTurnDone()
 	if hasQueued {
@@ -1620,6 +1922,7 @@ func (m *Manager) loadAny(id string) (*session, error) {
 		return s, nil
 	}
 	ownerBot := DefaultBotID
+	sessWorkDir := m.opts.WorkDir
 	if bs, ok := m.opts.Store.(BotStore); ok {
 		gotBot, gotCWD, err := bs.SessionOwner(id)
 		if err != nil {
@@ -1628,11 +1931,14 @@ func (m *Manager) loadAny(id string) (*session, error) {
 			}
 			return nil, err
 		}
-		if m.opts.WorkDir != "" && gotCWD != m.opts.WorkDir {
+		if !m.opts.MultiWorkspace && m.opts.WorkDir != "" && gotCWD != m.opts.WorkDir {
 			return nil, ErrNotFound
 		}
+		if gotCWD != "" {
+			sessWorkDir = gotCWD
+		}
 		ownerBot = effectiveBotID(gotBot)
-	} else if m.opts.WorkDir != "" {
+	} else if !m.opts.MultiWorkspace && m.opts.WorkDir != "" {
 		ok, err := m.opts.Store.InDir(id, m.opts.WorkDir)
 		if err != nil {
 			if strings.Contains(err.Error(), "not found") {
@@ -1665,16 +1971,27 @@ func (m *Manager) loadAny(id string) (*session, error) {
 		model = m.opts.Runtime.DefaultModel()
 	}
 	now := time.Now().UTC()
+	if sessWorkDir == "" && rec.Metadata["cwd"] != "" {
+		sessWorkDir = rec.Metadata["cwd"]
+	}
+	var disableFindings bool
+	if sfs, ok := m.opts.Store.(sessionFindingsStore); ok {
+		if df, err := sfs.GetSessionDisableFindings(id); err == nil {
+			disableFindings = df
+		}
+	}
 	s := &session{
-		id:        id,
-		botID:     ownerBot,
-		title:     rec.Title,
-		model:     model,
-		createdAt: orNow(rec.CreatedAt, now),
-		updatedAt: orNow(rec.UpdatedAt, now),
-		messages:  msgs,
-		lastUsed:  now,
-		bus:       newBusAt(m.opts.ReplayEvents, m.reloadBaseLocked(id)),
+		id:              id,
+		botID:           ownerBot,
+		title:           rec.Title,
+		model:           model,
+		workDir:         sessWorkDir,
+		disableFindings: disableFindings,
+		createdAt:       orNow(rec.CreatedAt, now),
+		updatedAt:       orNow(rec.UpdatedAt, now),
+		messages:        msgs,
+		lastUsed:        now,
+		bus:             newBusAt(m.opts.ReplayEvents, m.reloadBaseLocked(id)),
 	}
 	m.sessions[id] = s
 	return s, nil
@@ -1753,6 +2070,8 @@ func (s *session) info() SessionInfo {
 		BotID:     effectiveBotID(s.botID),
 		Title:     s.title,
 		Model:     s.model,
+		WorkDir:   s.workDir,
+		SwarmID:   s.swarmID,
 		Status:    SessionIdle,
 		MsgCount:  len(s.messages),
 		LastSeq:   s.bus.lastSeq(),

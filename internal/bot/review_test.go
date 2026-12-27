@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 )
 
 // Regression tests for the round-1 review of PR #43 (H2, M4, L3, L4).

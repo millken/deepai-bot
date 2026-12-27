@@ -110,7 +110,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 			s.lastRenew = now
 		} else {
 			s.svc.setMode("standby")
-			s.log.Info("schedule: another deepai-bot holds the lease; standby mode")
+			s.log.Info("schedule: another deepai-deck holds the lease; standby mode")
 		}
 	}
 	if s.svc.Mode() == "active" {

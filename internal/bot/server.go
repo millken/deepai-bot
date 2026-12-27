@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/millken/deepai-deck/internal/schedule"
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
 )
 
 //go:embed web
@@ -143,7 +143,11 @@ func NewServer(opts ServerOptions) *Server {
 	s.mux.Handle("GET /v1/bots/{bot_id}/schedules", s.auth(s.handleListSchedules))
 	s.mux.Handle("POST /v1/bots/{bot_id}/schedules", s.auth(s.handleCreateSchedule))
 
-	// Flat aliases bound to default bot + current workdir.
+	// Multi-workspace registry endpoints.
+	s.mux.Handle("GET /v1/workspaces", s.auth(s.handleListWorkspaces))
+	s.mux.Handle("POST /v1/workspaces", s.auth(s.handleAddWorkspace))
+
+	// Flat aliases bound to default bot.
 	s.mux.Handle("GET /v1/sessions", s.auth(s.handleListSessions))
 	s.mux.Handle("POST /v1/sessions", s.auth(s.handleCreateSession))
 	s.mux.Handle("GET /v1/sessions/{id}", s.auth(s.handleGetSession))
@@ -190,6 +194,10 @@ func NewServer(opts ServerOptions) *Server {
 	s.mux.Handle("POST /v1/tokens", s.auth(s.handleCreateToken))
 	s.mux.Handle("DELETE /v1/tokens/{id}", s.auth(s.handleRevokeToken))
 	s.mux.Handle("GET /metrics", s.auth(s.handleMetrics))
+
+	s.registerSwarmRoutes()
+	s.registerWorkflowRoutes()
+	s.registerFindingsRoutes()
 
 	if !opts.DisableWebUI {
 		sub, _ := fs.Sub(webFS, "web")
@@ -591,7 +599,7 @@ func (s *Server) handleDeleteBotSkill(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	list, err := s.m.ListSessionsForBot(botIDFromRequest(r), limit)
+	list, err := s.m.ListSessionsFiltered(botIDFromRequest(r), r.URL.Query().Get("work_dir"), limit)
 	if err != nil {
 		s.writeErr(w, err)
 		return

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/millken/deepai-bot/internal/bot"
+	"github.com/millken/deepai-deck/internal/bot"
 	"github.com/millken/deepai/pkg/models"
 )
 
@@ -63,7 +63,7 @@ func TestGatewaySecretSlashCommandDMOnlyAndRedacted(t *testing.T) {
 		MessageID: "777", Text: "/secret set NOTION_KEY " + rawVal,
 	})
 	ad.waitForSent(t, "{{secret:NOTION_KEY}}")
-	ad.waitForSent(t, "deepai-bot secret set")
+	ad.waitForSent(t, "deepai-deck secret set")
 
 	ad.delMu.Lock()
 	deletedIDs := append([]string(nil), ad.deleted...)

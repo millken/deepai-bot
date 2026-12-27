@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/millken/deepai/pkg/hook"
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 )
 
 // autoAnswerText is what the bot answers on the user's behalf when nobody

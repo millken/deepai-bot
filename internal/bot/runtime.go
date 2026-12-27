@@ -67,6 +67,13 @@ type TurnInput struct {
 	ToolAllowlist     []string
 	Extensions        BotExtensions
 	DisableSelfTrain  bool
+	DisableFindings   bool
+
+	// Per-turn workspace & tool injection (used by multi-workspace & Swarm).
+	WorkDir        string
+	WriteRoot      string
+	ExtraTools     []models.Tool
+	NonInteractive bool
 }
 
 // TurnOutput is what a finished (or interrupted) turn produced.
@@ -78,6 +85,7 @@ type TurnOutput struct {
 	Usage       *agent.Usage
 	ToolCalls   int
 	LLMTurns    int
+	ToolMetrics []agent.ToolResultMetric
 }
 
 // Store persists sessions. In production it is pkg/chat's SQLite session
@@ -100,6 +108,13 @@ type Store interface {
 	InDir(id, cwd string) (bool, error)
 	Rename(id, title string) error
 	Delete(id string) error
+}
+
+// MessageRangeLoader is optionally implemented by Store (such as
+// internal/store.SessionStore and MemoryStore) so findings can load a single
+// turn's persisted message range by inclusive 1-based sequence numbers.
+type MessageRangeLoader interface {
+	LoadMessagesRange(ctx context.Context, sessionID string, startSeq, endSeq int) ([]models.Message, error)
 }
 
 // Locker is the optional single-writer lock a Store may offer; the SQLite

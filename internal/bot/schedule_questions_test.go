@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai-bot/internal/schedule"
+	"github.com/millken/deepai-deck/internal/schedule"
 )
 
 // questionRuntime asks one or more questions on every turn. It stands in for

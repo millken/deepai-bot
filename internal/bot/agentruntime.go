@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,16 +9,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/millken/deepai-deck/internal/findings"
+	"github.com/millken/deepai-deck/internal/memory"
+	"github.com/millken/deepai-deck/internal/schedule"
 	"github.com/millken/deepai/pkg/agent"
 	"github.com/millken/deepai/pkg/llm"
-	"github.com/millken/deepai/pkg/memory"
 	"github.com/millken/deepai/pkg/models"
 	"github.com/millken/deepai/pkg/sandbox"
-	"github.com/millken/deepai-bot/internal/schedule"
 	"github.com/millken/deepai/pkg/skill"
 	"github.com/millken/deepai/pkg/subagent"
 	"github.com/millken/deepai/pkg/tools"
@@ -105,7 +108,7 @@ func NewAgentRuntime(cfg AgentRuntimeConfig) (*AgentRuntime, error) {
 		cfg.MemoryUserID = DefaultMemoryUserID
 	}
 	if strings.TrimSpace(cfg.SandboxBaseDir) == "" {
-		cfg.SandboxBaseDir = filepath.Join(os.TempDir(), "deepai-bot-sandbox")
+		cfg.SandboxBaseDir = filepath.Join(os.TempDir(), "deepai-deck-sandbox")
 	}
 	log := cfg.Logger
 	if log == nil {
@@ -145,7 +148,7 @@ func (r *AgentRuntime) snapshotConfig() AgentRuntimeConfig {
 
 func (r *AgentRuntime) Info() Info {
 	cfg := r.snapshotConfig()
-	info := Info{Name: "deepai-bot", Version: cfg.Version, WorkDir: cfg.WorkDir, DefaultModel: cfg.Models.DefaultName()}
+	info := Info{Name: "deepai-deck", Version: cfg.Version, WorkDir: cfg.WorkDir, DefaultModel: cfg.Models.DefaultName()}
 	for _, d := range cfg.Models.List() {
 		info.Models = append(info.Models, ModelInfo{Name: d.Name, Provider: d.Provider, Model: d.Model})
 	}
@@ -229,6 +232,7 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 		maxToolCalls = in.MaxToolCalls
 	}
 
+	workDir := cmp.Or(strings.TrimSpace(in.WorkDir), cfg.WorkDir)
 	var turnSkills *skill.Registry
 	if !in.Extensions.IsolatedPrompt && cfg.BaseSkills != nil {
 		turnSkills = cfg.BaseSkills.Clone()
@@ -238,6 +242,18 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 	if dir := botSkillsDir(cfg.BotDataDir, botID); dir != "" {
 		if st, statErr := os.Stat(dir); statErr == nil && st.IsDir() {
 			_ = turnSkills.LoadFromDir(dir)
+		}
+	}
+	if !in.Extensions.IsolatedPrompt && workDir != "" {
+		dir := filepath.Join(workDir, ".deepai", "skills")
+		if st, statErr := os.Stat(dir); statErr == nil && st.IsDir() {
+			_ = turnSkills.LoadFromDir(dir)
+			cleanDir := filepath.Clean(dir)
+			for _, sk := range turnSkills.List() {
+				if filepath.Clean(filepath.Dir(sk.Dir)) == cleanDir {
+					sk.Source = "project"
+				}
+			}
 		}
 	}
 
@@ -271,14 +287,19 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 			presentFiles = nil
 		}
 	}
-
+	for _, et := range in.ExtraTools {
+		toolsReg.Unregister(et.Name)
+		_ = toolsReg.Register(et)
+	}
 	memUserID := cfg.MemoryUserID
 	if uid := strings.TrimSpace(in.MemoryUserID); uid != "" {
 		memUserID = uid
 	}
 
+	metrics := &turnMetricsCollector{}
 	a := agent.New(agent.AgentConfig{
 		LLMProvider:        provider,
+		Metrics:            metrics,
 		Tools:              toolsReg,
 		PresentFiles:       presentFiles,
 		Sandbox:            c.sb,
@@ -287,16 +308,16 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 		ReasoningEffort:    effort,
 		TurnInjectionExtra: cfg.SystemPromptSuffix,
 		DisableEnterPlan:   disableEnterPlan,
+		NonInteractive:     in.NonInteractive,
 		MaxToolCalls:       maxToolCalls,
 		MaxTokens:          cfg.MaxTokens,
 		Temperature:        temperature,
 		RequestTimeout:     cfg.RequestTimeout,
 		UserInteraction:    in.Interaction,
 		Steer:              in.Steer,
-		WorkDir:            cfg.WorkDir,
-		MemoryService:      cfg.MemoryService,
-		MemoryExtractor:    cfg.MemoryExtractor,
-		MemoryUserID:       memUserID,
+		WorkDir:            workDir,
+		MemoryInject:       cfg.MemoryService.InjectHook(memUserID),
+		MemoryFlush:        cfg.MemoryService.FlushHook(cfg.MemoryExtractor),
 		ImageDetail:        "low",
 		AgentCatalog:       cfg.AgentCatalog,
 		Session:            carry,
@@ -343,6 +364,15 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 		onBotSaved:       cfg.OnBotUpdated,
 		allowLocal:       cfg.AllowLoopbackHTTP,
 	})
+	if in.DisableFindings {
+		ctx = findings.WithDisableFindings(ctx, true)
+	}
+	if workDir != "" {
+		ctx = tools.WithWorkDir(ctx, workDir)
+	}
+	if wr := strings.TrimSpace(in.WriteRoot); wr != "" {
+		ctx = tools.WithWriteRoot(ctx, wr)
+	}
 	ctx = tools.WithSubagentConstraints(ctx, tools.SubagentConstraints{
 		Tools:             toolsReg,
 		DefaultModel:      in.Model,
@@ -410,7 +440,7 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 			// draining a.Events() into the closed gate until Run returns.
 			abandon()
 			c.r.log.Warn("bot: agent run did not stop after cancel; abandoned", "session", in.SessionID)
-			return &TurnOutput{Messages: in.Messages}, ctx.Err()
+			return &TurnOutput{Messages: in.Messages, ToolMetrics: metrics.snapshot()}, ctx.Err()
 		}
 	}
 	if out.panicked {
@@ -427,7 +457,7 @@ func (c *agentConversation) RunTurn(ctx context.Context, in TurnInput) (*TurnOut
 		gate.close()
 	}
 
-	result := &TurnOutput{Messages: in.Messages}
+	result := &TurnOutput{Messages: in.Messages, ToolMetrics: metrics.snapshot()}
 	if out.res != nil {
 		result.Messages = out.res.Messages
 		result.FinalOutput = out.res.FinalOutput
@@ -453,6 +483,25 @@ func (c *agentConversation) summarizer(model string) agent.SessionSummarizer {
 		return nil
 	}
 	return agent.NewLLMSessionSummarizer(provider, name)
+}
+
+type turnMetricsCollector struct {
+	mu    sync.Mutex
+	tools []agent.ToolResultMetric
+}
+
+func (c *turnMetricsCollector) RecordTurn(agent.TurnMetrics) {}
+
+func (c *turnMetricsCollector) RecordToolResult(m agent.ToolResultMetric) {
+	c.mu.Lock()
+	c.tools = append(c.tools, m)
+	c.mu.Unlock()
+}
+
+func (c *turnMetricsCollector) snapshot() []agent.ToolResultMetric {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.tools)
 }
 
 // emitGate forwards events until closed. close waits out any send in

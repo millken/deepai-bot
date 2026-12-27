@@ -198,14 +198,16 @@ func (s *Service) TriggerWebhook(ctx context.Context, scheduleID string, req Web
 
 	renderedPrompt := renderWebhookPrompt(v.Prompt, v.Trigger, req.Headers, req.Body, payloadMap)
 	r := Run{
-		ID:             newID("run_"),
-		ScheduleID:     scheduleID,
-		Seq:            s.nextSeqLocked(ctx, scheduleID),
-		Trigger:        FireWebhook,
-		ScheduledFor:   now,
-		RequestID:      requestID,
-		Status:         RunPending,
-		PromptOverride: renderedPrompt,
+		ID:              newID("run_"),
+		ScheduleID:      scheduleID,
+		Seq:             s.nextSeqLocked(ctx, scheduleID),
+		Trigger:         FireWebhook,
+		ScheduledFor:    now,
+		RequestID:       requestID,
+		Status:          RunPending,
+		PromptOverride:  renderedPrompt,
+		WorkDir:         v.WorkDir,
+		DisableFindings: v.Options.DisableFindings,
 	}
 
 	if active := s.activeRunsLocked(ctx, scheduleID); len(active) > 0 {
@@ -645,15 +647,17 @@ func (s *Service) triggerDownstreamChainsLocked(ctx context.Context, upstream Ru
 			continue
 		}
 		child := Run{
-			ID:             newID("run_"),
-			ScheduleID:     ds.ID,
-			Seq:            s.nextSeqLocked(ctx, ds.ID),
-			Trigger:        FireChain,
-			ScheduledFor:   now,
-			RequestID:      reqID,
-			Status:         RunPending,
-			PromptOverride: renderChainPrompt(ds.Prompt, upstream),
-			ChainDepth:     upstream.ChainDepth + 1,
+			ID:              newID("run_"),
+			ScheduleID:      ds.ID,
+			Seq:             s.nextSeqLocked(ctx, ds.ID),
+			Trigger:         FireChain,
+			ScheduledFor:    now,
+			RequestID:       reqID,
+			Status:          RunPending,
+			PromptOverride:  renderChainPrompt(ds.Prompt, upstream),
+			ChainDepth:      upstream.ChainDepth + 1,
+			WorkDir:         ds.WorkDir,
+			DisableFindings: upstream.DisableFindings || ds.Options.DisableFindings,
 		}
 		if active := s.activeRunsLocked(ctx, ds.ID); len(active) > 0 {
 			switch ds.Options.Overlap {

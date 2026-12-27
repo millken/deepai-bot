@@ -268,7 +268,7 @@ func (m *Manager) ensureSandboxDirLocked(s *session) (string, error) {
 	}
 	base := strings.TrimSpace(m.opts.UploadBaseDir)
 	if base == "" {
-		base = filepath.Join(os.TempDir(), "deepai-bot-uploads")
+		base = filepath.Join(os.TempDir(), "deepai-deck-uploads")
 	}
 	dir := filepath.Join(base, "session-"+s.id+"-"+randomHex(4))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
