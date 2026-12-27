@@ -26,7 +26,7 @@ var (
 	daemonProbeTimeout = 500 * time.Millisecond
 )
 
-// daemonState is written by a running server to ~/.deepai/bot/instances/<hash>.json
+// daemonState is written by a running server to ~/.deepai/deck/instances/<hash>.json
 // (and mirrored to ~/.deepai/deck/deck.json when no other live daemon owns it) so
 // stop/status and GUI launchers can discover running instances safely across workdirs.
 type daemonState struct {

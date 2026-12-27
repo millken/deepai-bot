@@ -12,7 +12,7 @@ import (
 )
 
 // OpenAI-compatible Chat Completions & Models endpoints so Open WebUI,
-// Cherry Studio, Raycast, and Cursor can talk directly to deepai-bot with full
+// Cherry Studio, Raycast, and Cursor can talk directly to deepai-deck with full
 // tool, memory, and multi-bot persona support (docs/BOT_NEXT_DESIGN.md §6.2).
 
 var (

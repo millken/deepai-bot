@@ -13,7 +13,7 @@ import (
 )
 
 // MemoryStore is a non-persistent Store, BotStore and BotRegistry used by
-// tests and by `deepai-bot serve --ephemeral`.
+// tests and by `deepai-deck serve --ephemeral`.
 type MemoryStore struct {
 	mu              sync.Mutex
 	bots            map[string]BotProfile

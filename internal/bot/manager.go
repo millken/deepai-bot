@@ -37,7 +37,7 @@ var (
 	ErrClosed          = errors.New("bot is shutting down")
 )
 
-// SessionSource is the `source` column bot-created sessions get in bot.db.
+// SessionSource is the `source` column bot-created sessions get in deck.db.
 const SessionSource = "bot"
 
 // lockRefreshInterval keeps a turn's session lock well inside the store's
@@ -55,7 +55,7 @@ type Options struct {
 	// placeholders (optional; defaults to an in-memory store).
 	Secrets SecretStore
 	// BotDataDir is the root directory for per-bot state on disk (e.g.
-	// ~/.deepai/bot/bots/<bot_id>/skills/); cleaned up on DeleteBot.
+	// ~/.deepai/deck/bots/<bot_id>/skills/); cleaned up on DeleteBot.
 	BotDataDir string
 	// WorkDir is the default directory recorded on created sessions. When
 	// MultiWorkspace is false (default), it also scopes List/Load to sessions

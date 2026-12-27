@@ -13,7 +13,7 @@ const (
 	defaultNoisyAuditCap       = 60       // max unauthenticated failure records per minute per action
 )
 
-// AuditEntry is one line in ~/.deepai/bot/audit.jsonl (docs/BOT_NEXT_DESIGN.md §6.3).
+// AuditEntry is one line in ~/.deepai/deck/audit.jsonl (docs/BOT_NEXT_DESIGN.md §6.3).
 type AuditEntry struct {
 	Time    time.Time `json:"time"`
 	Action  string    `json:"action"`

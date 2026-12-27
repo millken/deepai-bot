@@ -94,7 +94,7 @@ type CreateTokenRequest struct {
 	TTL       string     `json:"ttl,omitempty"` // optional duration string e.g. "720h"
 }
 
-// TokenStore persists scoped API tokens (bot_tokens in bot.db or in-memory).
+// TokenStore persists scoped API tokens (bot_tokens in deck.db or in-memory).
 type TokenStore interface {
 	CreateToken(ctx context.Context, req CreateTokenRequest) (TokenRecord, error)
 	LookupToken(ctx context.Context, tokenHash string) (TokenRecord, error)
@@ -259,7 +259,7 @@ func (s *MemoryTokenStore) TouchToken(_ context.Context, id string, at time.Time
 
 // ─────────────────────── SQLiteTokenStore ───────────────────────
 
-// SQLiteTokenStore persists bot_tokens in bot.db (docs/BOT_NEXT_DESIGN.md §6.1).
+// SQLiteTokenStore persists bot_tokens in deck.db (docs/BOT_NEXT_DESIGN.md §6.1).
 type SQLiteTokenStore struct {
 	db *sql.DB
 }

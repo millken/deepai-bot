@@ -157,7 +157,7 @@ func (s *MemorySecretStore) DeleteAllSecretsForBot(_ context.Context, botID stri
 
 // ─────────────────────── SQLiteSecretStore ───────────────────────
 
-// SQLiteSecretStore persists machine-sealed secrets in bot.db using pkg/secret.
+// SQLiteSecretStore persists machine-sealed secrets in deck.db using pkg/secret.
 type SQLiteSecretStore struct {
 	db *sql.DB
 }

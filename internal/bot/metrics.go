@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// Metrics tracks Prometheus-compatible counters and gauges for deepai-bot
+// Metrics tracks Prometheus-compatible counters and gauges for deepai-deck
 // without introducing external dependencies (docs/BOT_NEXT_DESIGN.md §6.3).
 type Metrics struct {
 	mu sync.Mutex

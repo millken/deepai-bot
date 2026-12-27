@@ -11,23 +11,23 @@ import (
 	"time"
 )
 
-// SQLiteStore keeps schedules/runs in deepai-bot's own bot.db. The package
+// SQLiteStore keeps schedules/runs in deepai-deck's own deck.db. The package
 // only uses database/sql; the driver is opened by the command that wires the
-// bot together (cmd/deepai-bot), so the CLI never touches these tables.
+// bot together (cmd/deepai-deck), so the CLI never touches these tables.
 //
 // When workDir is non-empty (NewSQLiteStoreForDir), every schedule query,
 // run lookup, lease and meta version is isolated to that work_dir bucket so
-// multiple deepai-bot processes serving different repositories over the same
-// ~/.deepai/bot/bot.db never steal each other's leases or fire across repos.
+// multiple deepai-deck processes serving different repositories over the same
+// ~/.deepai/deck/deck.db never steal each other's leases or fire across repos.
 type SQLiteStore struct {
 	db      *sql.DB
 	workDir string
 }
 
-// NewSQLiteStore wraps an already-open bot.db connection without work_dir scoping.
+// NewSQLiteStore wraps an already-open deck.db connection without work_dir scoping.
 func NewSQLiteStore(db *sql.DB) *SQLiteStore { return &SQLiteStore{db: db} }
 
-// NewSQLiteStoreForDir wraps bot.db scoped to a specific workDir bucket.
+// NewSQLiteStoreForDir wraps deck.db scoped to a specific workDir bucket.
 func NewSQLiteStoreForDir(db *sql.DB, workDir string) *SQLiteStore {
 	return &SQLiteStore{db: db, workDir: strings.TrimSpace(workDir)}
 }

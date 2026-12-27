@@ -1,4 +1,4 @@
-// Package schedule implements timed tasks for deepai-bot: a task definition
+// Package schedule implements timed tasks for deepai-deck: a task definition
 // (Schedule), a per-execution record (Run), a Store, a Service with validation
 // and a non-blocking Scheduler. One trigger = one ordinary bot turn in a
 // session; the package itself never depends on pkg/bot or pkg/agent.

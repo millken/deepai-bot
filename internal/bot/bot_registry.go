@@ -114,7 +114,7 @@ func (e BotExtensions) Clone() BotExtensions {
 	return out
 }
 
-// BotProfile is one registered persona inside deepai-bot (docs/BOT_MULTI_DESIGN.md §3).
+// BotProfile is one registered persona inside deepai-deck (docs/BOT_MULTI_DESIGN.md §3).
 type BotProfile struct {
 	ID            string        `json:"id"`
 	Name          string        `json:"name"`
@@ -170,7 +170,7 @@ type UpdateBotRequest struct {
 	Extensions    *BotExtensions `json:"extensions,omitempty"`
 }
 
-// BotRegistry persists bot personas (bots table in bot.db or MemoryStore).
+// BotRegistry persists bot personas (bots table in deck.db or MemoryStore).
 type BotRegistry interface {
 	EnsureDefault(ctx context.Context) error
 	ListBots(ctx context.Context) ([]BotProfile, error)
@@ -181,7 +181,7 @@ type BotRegistry interface {
 }
 
 // BotStore is the optional multi-bot session extension implemented by
-// botSessionStore (bot.db) and MemoryStore. Stores that only implement Store
+// botSessionStore (deck.db) and MemoryStore. Stores that only implement Store
 // fall back cleanly to DefaultBotID.
 type BotStore interface {
 	CreateForBot(botID string, opts models.CreateOpts) (*models.Session, error)

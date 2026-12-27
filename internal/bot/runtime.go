@@ -89,11 +89,11 @@ type TurnOutput struct {
 }
 
 // Store persists sessions. In production it is pkg/chat's SQLite session
-// store over the bot's own database (~/.deepai/bot/bot.db), wrapped in
-// cmd/deepai-bot; the CLI's deepai.db is never opened, so bot and CLI
+// store over the bot's own database (~/.deepai/deck/deck.db), wrapped in
+// cmd/deepai-deck; the CLI's deepai.db is never opened, so bot and CLI
 // sessions, memory and locks are fully separate.
 //
-// bot.db is one file per user, shared by every deepai-bot process, while a
+// deck.db is one file per user, shared by every deepai-deck process, while a
 // bot serves one working directory: the Manager only lists and opens
 // sessions created in its WorkDir, through ListRecentInDir and InDir.
 type Store interface {
@@ -119,7 +119,7 @@ type MessageRangeLoader interface {
 
 // Locker is the optional single-writer lock a Store may offer; the SQLite
 // store does. While a turn runs the Manager holds the session's lock so
-// another deepai-bot process on the same bot.db cannot interleave writes.
+// another deepai-deck process on the same deck.db cannot interleave writes.
 type Locker interface {
 	AcquireSessionLock(sessionID string, owner models.LockOwner, force bool) error
 	RefreshSessionLock(sessionID string, owner models.LockOwner) error

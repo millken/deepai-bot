@@ -77,7 +77,7 @@ func validateTrainingTextSafety(texts ...string) error {
 }
 
 // SaveBotSkillTool lets a bot crystallize domain workflows or third-party API
-// manuals taught during conversation into its own isolated `~/.deepai/bot/bots/<id>/skills/<name>/SKILL.md`.
+// manuals taught during conversation into its own isolated `~/.deepai/deck/bots/<id>/skills/<name>/SKILL.md`.
 func SaveBotSkillTool() models.Tool {
 	return models.Tool{
 		Name:        "save_bot_skill",
@@ -462,7 +462,7 @@ func botSkillsDir(botDataDir, botID string) string {
 }
 
 // BotSkillInfo describes one bot-exclusive skill stored under
-// ~/.deepai/bot/bots/<bot_id>/skills/<name>/SKILL.md.
+// ~/.deepai/deck/bots/<bot_id>/skills/<name>/SKILL.md.
 type BotSkillInfo struct {
 	Name        string    `json:"name"`
 	Description string    `json:"description,omitempty"`

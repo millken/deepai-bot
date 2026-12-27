@@ -13,7 +13,7 @@ import (
 )
 
 // Tool returns the single `schedule` tool. It is only registered in the
-// deepai-bot process; the CLI never sees it (docs/BOT_SCHEDULER_DESIGN.md §0).
+// deepai-deck process; the CLI never sees it (docs/BOT_SCHEDULER_DESIGN.md §0).
 func Tool(svc *Service) models.Tool {
 	return models.Tool{
 		Name: "schedule",

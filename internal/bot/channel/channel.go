@@ -1,4 +1,4 @@
-// Package channel implements the IM Channel Adapter Gateway for deepai-bot
+// Package channel implements the IM Channel Adapter Gateway for deepai-deck
 // (Telegram Long Polling, Feishu/Lark, etc.). It sits strictly on top of
 // pkg/bot.Manager and pkg/schedule.Service without coupling to pkg/agent.
 //
@@ -177,7 +177,7 @@ type Binding struct {
 	UpdatedAt time.Time
 }
 
-// BindingStore persists channel_bindings in bot.db (or in-memory for tests).
+// BindingStore persists channel_bindings in deck.db (or in-memory for tests).
 type BindingStore interface {
 	GetBinding(ctx context.Context, channel, chatID, threadID string) (Binding, bool, error)
 	PutBinding(ctx context.Context, b Binding) error
