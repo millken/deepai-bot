@@ -195,6 +195,10 @@ type SessionInfo struct {
 	SwarmID   string        `json:"swarm_id,omitempty"`
 	Status    SessionStatus `json:"status"`
 	TurnID    string        `json:"turn_id,omitempty"`
+	// TurnSeq is the seq of the running turn's turn_start event: subscribing
+	// with since=TurnSeq-1 replays exactly that turn without hitting a gap
+	// on sessions whose older events have left the replay buffer.
+	TurnSeq   int64         `json:"turn_seq,omitempty"`
 	MsgCount  int           `json:"msg_count"`
 	LastSeq   int64         `json:"last_seq"`
 	CreatedAt time.Time     `json:"created_at"`

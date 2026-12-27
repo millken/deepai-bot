@@ -595,7 +595,8 @@ async function openSession(id) {
   if (running) {
     state.replayTurnID = data.session.turn_id || "";
     state.replayMaxSeq = data.session.last_seq || 0;
-    state.subscribeSince = 0;
+    // 回放缓冲里旧回合可能已被消出，从 0 回放会触发 gap → 重载死循环；只回放当前回合
+    state.subscribeSince = data.session.turn_seq > 1 ? data.session.turn_seq - 1 : 0;
     state.turnPhaseText = "正在同步运行状态…";
     state.turnStartedAt = Date.now();
     state.turnToolCount = 0;
@@ -953,7 +954,15 @@ function handleEvent(e, sub = "") {
 
   switch (e.type) {
     case "gap":
-      openSession(state.activeSession.id);
+      // 当前回合本身已超出回放缓冲时，再 openSession 只会再次 gap；改为仅接实时事件
+      if (state.replayTurnID) {
+        state.replayTurnID = "";
+        state.replayMaxSeq = 0;
+        state.subscribeSince = state.lastSeq;
+        subscribeWS(state.activeSession.id, true);
+      } else {
+        openSession(state.activeSession.id);
+      }
       break;
     case "turn_start":
       state.streamingText = "";

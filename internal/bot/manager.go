@@ -221,6 +221,7 @@ type activeTurn struct {
 	disableFindings          bool
 	transientDisableFindings bool
 	msgSeqStart              int
+	startSeq                 int64 // seq of this turn's turn_start on s.bus
 	workDir                  string
 	writeRoot                string
 	extraTools               []models.Tool
@@ -1527,7 +1528,10 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 	}()
 
 	startEvt := Event{BotID: botID, SessionID: s.id, TurnID: t.id, Type: EventTurnStart, Text: history[len(history)-1].Content}
-	s.bus.publish(startEvt)
+	s.mu.Lock()
+	startEvt = s.bus.publish(startEvt)
+	t.startSeq = startEvt.Seq
+	s.mu.Unlock()
 	m.global.publish(startEvt)
 
 	var hadSteer atomic.Bool
@@ -2081,6 +2085,7 @@ func (s *session) info() SessionInfo {
 	if s.turn != nil {
 		info.Status = SessionRunning
 		info.TurnID = s.turn.id
+		info.TurnSeq = s.turn.startSeq
 		for _, pq := range s.turn.questions {
 			info.Pending = append(info.Pending, pq.q)
 		}

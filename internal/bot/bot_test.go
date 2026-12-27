@@ -197,6 +197,53 @@ func TestManagerTurnStreamsAndPersists(t *testing.T) {
 	}
 }
 
+// A client that reloads a running session replays the current turn from
+// SessionInfo.TurnSeq; subscribing from 0 would report a gap as soon as the
+// session's older events have left the replay buffer.
+func TestSessionInfoTurnSeqReplaysRunningTurnWithoutGap(t *testing.T) {
+	rt := newGatedRuntime("gate")
+	m, _ := NewManager(Options{Runtime: rt, Store: NewMemoryStore(), IdleTimeout: -1, ReplayEvents: 8})
+	defer m.Close(context.Background())
+
+	sess, err := m.CreateSession(CreateSessionRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older events than the replay buffer can hold, as on any long session.
+	s, _ := m.loadAny(sess.ID)
+	for i := 0; i < 10; i++ {
+		s.bus.publish(Event{SessionID: sess.ID, Type: EventHeartbeat})
+	}
+
+	turn, err := m.Send(sess.ID, SendRequest{Content: "second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-rt.started
+	defer func() { close(rt.release); waitTurn(t, turn) }()
+
+	info, _, err := m.GetSession(sess.ID)
+	if err != nil || info.Status != SessionRunning || info.TurnID != turn.ID {
+		t.Fatalf("session = %+v, err = %v", info, err)
+	}
+	if _, _, gap, _ := m.Subscribe(sess.ID, 0); !gap {
+		t.Fatal("subscribe from 0 on a session with evicted events must report a gap")
+	}
+	sub, backlog, gap, err := m.Subscribe(sess.ID, info.TurnSeq-1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	if gap || len(backlog) == 0 || backlog[0].Type != EventTurnStart || backlog[0].Seq != info.TurnSeq {
+		t.Fatalf("gap = %v, backlog = %+v", gap, backlog)
+	}
+	for _, e := range backlog {
+		if e.TurnID != turn.ID {
+			t.Fatalf("replay leaked event from another turn: %+v", e)
+		}
+	}
+}
+
 func TestManagerBusyCancelAndReplay(t *testing.T) {
 	m, _, _ := newTestManager(t)
 	info, _ := m.CreateSession(CreateSessionRequest{})
