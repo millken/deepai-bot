@@ -1069,7 +1069,54 @@ async function openSessionQuietQueue() {
   renderQueue(data.queue || []);
 }
 
+async function uploadFiles(files) {
+  if (!files.length) return;
+  if (!state.activeSession) await createSession();
+  for (const f of files) {
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const att = await api(`/v1/bots/${encodeURIComponent(state.currentBot)}/sessions/${encodeURIComponent(state.activeSession.id)}/attachments`, {
+        method: "POST",
+        body: fd,
+      });
+      state.pendingAttachments.push(att);
+    } catch (err) {
+      alert("上传失败: " + err.message);
+    }
+  }
+  renderAttachments();
+}
+
+function bindComposerFiles() {
+  $("fileInput").addEventListener("change", async (e) => {
+    await uploadFiles(Array.from(e.target.files || []));
+    e.target.value = "";
+  });
+
+  const input = $("composerInput");
+  input.addEventListener("paste", (e) => {
+    const files = Array.from(e.clipboardData?.items || [])
+      .filter((it) => it.kind === "file")
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (!files.length) return;
+    e.preventDefault();
+    uploadFiles(files);
+  });
+
+  input.addEventListener("dragover", (e) => {
+    if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+  });
+  input.addEventListener("drop", (e) => {
+    if (!e.dataTransfer?.files.length) return;
+    e.preventDefault();
+    uploadFiles(Array.from(e.dataTransfer.files));
+  });
+}
+
 function bindUI() {
+  bindComposerFiles();
   $("tokenSaveBtn").addEventListener("click", () => {
     setToken($("tokenInput").value.trim());
     $("authModal").classList.add("hidden");
@@ -1201,27 +1248,6 @@ function bindUI() {
   $("stopBtn").addEventListener("click", async () => {
     if (!state.activeSession) return;
     await api(`/v1/bots/${encodeURIComponent(state.currentBot)}/sessions/${encodeURIComponent(state.activeSession.id)}/cancel`, { method: "POST" });
-  });
-
-  $("fileInput").addEventListener("change", async (e) => {
-    const files = Array.from(e.target.files || []);
-    if (!files.length) return;
-    if (!state.activeSession) await createSession();
-    for (const f of files) {
-      const fd = new FormData();
-      fd.append("file", f);
-      try {
-        const att = await api(`/v1/bots/${encodeURIComponent(state.currentBot)}/sessions/${encodeURIComponent(state.activeSession.id)}/attachments`, {
-          method: "POST",
-          body: fd,
-        });
-        state.pendingAttachments.push(att);
-      } catch (err) {
-        alert("上传失败: " + err.message);
-      }
-    }
-    e.target.value = "";
-    renderAttachments();
   });
 
   $("chatLog").addEventListener("click", (e) => {
