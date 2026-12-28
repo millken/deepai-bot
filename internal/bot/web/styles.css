@@ -656,6 +656,101 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: var(--p
 .badge.wf-ev-board { color: var(--codex); border-color: color-mix(in srgb, var(--codex) 45%, var(--border)); }
 .badge.wf-ev-artifact { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
 .badge.wf-ev-finish { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+.wf-run-args { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.wf-arg-chip {
+  font: 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  padding: 1px 6px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  max-width: 100%;
+}
+.wf-failure-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--err) 45%, var(--border));
+  background: color-mix(in srgb, var(--err) 8%, var(--surface-2));
+}
+.wf-failure-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--err); }
+.wf-failure-err {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow: auto;
+  font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.wf-steps { display: flex; flex-direction: column; gap: 6px; }
+.wf-step-phase { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); overflow: hidden; }
+.wf-step-phase.running { border-color: color-mix(in srgb, var(--primary) 45%, var(--border)); }
+.wf-step-phase.error { border-color: color-mix(in srgb, var(--err) 50%, var(--border)); }
+.wf-step-phase-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px; background: var(--surface-2); font-size: 12px; }
+.wf-step-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+.wf-step-phase.running .wf-step-dot { background: var(--primary); animation: pulse 1.4s ease-in-out infinite; }
+.wf-step-phase.error .wf-step-dot { background: var(--err); }
+.wf-step-phase.cancelled .wf-step-dot { background: var(--muted); }
+.wf-step-meta { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wf-step-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px 6px 10px;
+  margin-left: 11px;
+  border-left: 2px solid var(--border);
+}
+.wf-step-node-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.wf-step-node-head:hover { background: var(--surface-2); }
+.wf-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  font-size: 9.5px;
+  color: #fff;
+  background: var(--ok);
+}
+.wf-step-node.error .wf-step-icon { background: var(--err); }
+.wf-step-node.running .wf-step-icon { background: var(--primary); animation: pulse 1.4s ease-in-out infinite; }
+.wf-step-node.cancelled .wf-step-icon { background: var(--muted); }
+.wf-step-label { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-step-node.focused > .wf-step-node-head { background: color-mix(in srgb, var(--err) 14%, var(--surface-2)); }
+.wf-step-detail { display: flex; flex-direction: column; gap: 4px; padding: 4px 6px 4px 20px; }
+.wf-step-events { display: flex; flex-direction: column; gap: 2px; max-height: 180px; overflow: auto; }
+.wf-step-others-toggle { align-self: flex-start; }
+.wf-retry-notice {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--primary) 45%, var(--border));
+  background: color-mix(in srgb, var(--primary) 10%, var(--surface-2));
+}
 .wf-author-progress { display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: var(--surface-2); border-radius: 8px; border: 1px solid var(--border); }
 .wf-status-ok {
   background: color-mix(in srgb, var(--ok) 12%, var(--surface-2));

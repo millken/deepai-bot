@@ -217,6 +217,9 @@ func TestStartWaitEventsArtifactsAndHistoricalReload(t *testing.T) {
 	if done.Live {
 		t.Fatal("finished run should have Live=false")
 	}
+	if done.Request == nil || done.Request.Args["target"] != "deepai" || done.Request.Concurrency != 4 {
+		t.Fatalf("finished run lost its request: %+v", done.Request)
+	}
 	if done.PrimaryArtifact == "" || len(done.Artifacts) != 2 {
 		t.Fatalf("unexpected artifacts: primary=%q count=%d", done.PrimaryArtifact, len(done.Artifacts))
 	}
@@ -308,6 +311,12 @@ func TestStartWaitEventsArtifactsAndHistoricalReload(t *testing.T) {
 	}
 	if runs[0].RunID != done.RunID || runs[0].Outcome != workflow.OutcomeOK {
 		t.Fatalf("newest run mismatch: %+v", runs[0])
+	}
+	if runs[0].Request == nil || runs[0].Request.Args["target"] != "deepai" {
+		t.Fatalf("reloaded run lost request.json: %+v", runs[0].Request)
+	}
+	if runs[1].Request != nil {
+		t.Fatalf("incomplete run without request.json should have nil Request: %+v", runs[1].Request)
 	}
 	if runs[1].RunID != "20260101-000000-abc123" || runs[1].Outcome != workflow.OutcomeError || runs[1].Error != "interrupted" {
 		t.Fatalf("incomplete run mismatch: %+v", runs[1])

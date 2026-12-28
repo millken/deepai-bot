@@ -205,6 +205,103 @@ function isValidationOK(val) {
   return !Array.isArray(val.errors) || val.errors.length === 0;
 }
 
+// Rebuilds a phase → agent step tree from the flat event stream. Events emitted
+// while an agent is open belong to that agent; everything else lands in its phase.
+function buildStepGraph(events, run) {
+  const live = isRunActive(run);
+  const groups = [];
+  const byTask = new Map();
+  let cur = null;
+  let curNode = null;
+  const ensureGroup = (name) => {
+    if (!cur || cur.name !== name) {
+      cur = { key: `g${groups.length}`, name, status: "done", startedAt: "", endedAt: "", agents: [], others: [] };
+      groups.push(cur);
+    }
+  };
+  for (const ev of events || []) {
+    const type = ev.type || "log";
+    if (type === "phase") {
+      ensureGroup(ev.phase || ev.message || "phase");
+      curNode = null;
+      cur.startedAt = cur.startedAt || ev.ts || "";
+      continue;
+    }
+    if (!cur) ensureGroup("启动");
+    cur.endedAt = ev.ts || cur.endedAt;
+    const d = ev.data || {};
+    if (type === "agent_start") {
+      const node = {
+        key: d.task_id || `${cur.key}:a${cur.agents.length}`,
+        label: ev.message || d.actor || "agent",
+        role: d.role || "",
+        phase: cur.name,
+        startedAt: ev.ts || "",
+        endedAt: "",
+        durationMs: 0,
+        tokens: 0,
+        toolCalls: 0,
+        llmTurns: 0,
+        schemaRetries: 0,
+        error: "",
+        budget: false,
+        events: [],
+      };
+      cur.agents.push(node);
+      if (d.task_id) byTask.set(d.task_id, node);
+      curNode = node;
+      continue;
+    }
+    if (type === "agent_end") {
+      const node = (d.task_id && byTask.get(d.task_id)) || curNode;
+      if (node) {
+        node.endedAt = ev.ts || "";
+        node.durationMs = Number(d.duration_ms) || 0;
+        node.tokens = Number(d.total_tokens) || 0;
+        node.toolCalls = Number(d.tool_calls) || 0;
+        node.llmTurns = Number(d.llm_turns) || 0;
+        node.schemaRetries = Number(d.schema_retries) || 0;
+        node.error = d.error || "";
+        node.budget = Boolean(d.budget_exhausted);
+      }
+      curNode = null;
+      continue;
+    }
+    (curNode ? curNode.events : cur.others).push(ev);
+  }
+  let failed = null;
+  groups.forEach((g, i) => {
+    const last = i === groups.length - 1;
+    for (const n of g.agents) {
+      n.status = n.endedAt ? (n.error || n.budget ? "error" : "ok") : (live ? "running" : "cancelled");
+      if (!failed && n.status === "error") failed = n;
+    }
+    g.tokens = g.agents.reduce((s, n) => s + n.tokens, 0);
+    g.status = g.agents.some((n) => n.status === "running")
+      ? "running"
+      : last && !live && (run?.outcome === "error" || run?.outcome === "timeout" || run?.outcome === "stalled")
+        ? "error"
+        : last && !live && run?.outcome === "cancelled" ? "cancelled" : "done";
+  });
+  return { groups, failed };
+}
+
+// A run can only resume when the script declares an enum arg (from / resume*) whose
+// values match the phase names it emits.
+function findResumeArg(header, run) {
+  const phase = String(run?.phase || "");
+  if (!phase) return null;
+  for (const spec of normalizeHeaderArgs(header?.args)) {
+    if (!spec.enum.length || !/^(from|.*_from|resume.*|.*resume.*)$/.test(spec.name)) continue;
+    const hit = spec.enum.find((v) => phase === v || phase.startsWith(`${v}:`) || phase.startsWith(`${v}-`));
+    if (hit) return { name: spec.name, value: hit };
+  }
+  return null;
+}
+
+const STEP_ICON = { ok: "✓", error: "✗", running: "●", cancelled: "■" };
+const STEP_STATUS_LABEL = { ok: "完成", error: "失败", running: "运行中", cancelled: "已中断", done: "完成" };
+
 export class WorkflowPaneController {
   constructor(api, hooks = {}) {
     this.api = api;
@@ -237,6 +334,11 @@ export class WorkflowPaneController {
     this.artifactKind = "";
     this.artifactLoading = false;
     this.artifactError = "";
+    this.expandedSteps = new Set();
+    this.expandedPhaseLogs = new Set();
+    this.focusedStep = "";
+    this.showRawEvents = false;
+    this.retryNotice = "";
 
     this.activeTab = "scripts";
     this.elapsedTimer = null;
@@ -298,6 +400,11 @@ export class WorkflowPaneController {
     });
 
     this.$("wfTabScripts")?.addEventListener("click", (e) => {
+      if (e.target.closest("[data-wf-dismiss-retry]")) {
+        this.retryNotice = "";
+        this.renderScriptDetail();
+        return;
+      }
       if (e.target.closest("#wfRunBtn")) {
         this.runSelectedWorkflow();
         return;
@@ -366,6 +473,38 @@ export class WorkflowPaneController {
     });
 
     this.$("wfTabRuns")?.addEventListener("click", (e) => {
+      const stepToggle = e.target.closest("[data-wf-step-toggle]");
+      if (stepToggle) {
+        const k = stepToggle.dataset.wfStepToggle;
+        if (this.expandedSteps.has(k)) this.expandedSteps.delete(k);
+        else this.expandedSteps.add(k);
+        this.renderRunDetail(true);
+        return;
+      }
+      const phaseLogs = e.target.closest("[data-wf-phase-logs]");
+      if (phaseLogs) {
+        const k = phaseLogs.dataset.wfPhaseLogs;
+        if (this.expandedPhaseLogs.has(k)) this.expandedPhaseLogs.delete(k);
+        else this.expandedPhaseLogs.add(k);
+        this.renderRunDetail(true);
+        return;
+      }
+      const retryBtn = e.target.closest("[data-wf-retry]");
+      if (retryBtn) {
+        e.stopPropagation();
+        this.retryRun(retryBtn.dataset.wfRetry === "resume");
+        return;
+      }
+      if (e.target.closest("[data-wf-jump-step]")) {
+        e.stopPropagation();
+        this.jumpToFailedStep();
+        return;
+      }
+      if (e.target.closest("[data-wf-toggle-raw]")) {
+        this.showRawEvents = !this.showRawEvents;
+        this.renderRunDetail(true);
+        return;
+      }
       const cancelBtn = e.target.closest("[data-wf-cancel-run]");
       if (cancelBtn) {
         e.stopPropagation();
@@ -504,6 +643,7 @@ export class WorkflowPaneController {
   async selectWorkflow(name, autoOpen = true) {
     if (!name) return;
     this.selectedName = name;
+    this.retryNotice = "";
     this.validationResult = null;
     this.editorStatus = "";
     this.promoteStatus = "";
@@ -575,6 +715,7 @@ export class WorkflowPaneController {
       });
       this.upsertRun(run);
       this.onStateChange();
+      this.retryNotice = "";
       this.switchTab("runs");
       await this.selectRun(run.run_id, false);
     } catch (err) {
@@ -834,6 +975,41 @@ export class WorkflowPaneController {
       const det = this.$("wfRunDetail");
       if (det) det.innerHTML = `<div class="alert-bar">加载运行详情失败：${esc(err.message)}</div>`;
     }
+  }
+
+  // Re-launch from a finished run: prefill the Scripts form with that run's args
+  // and options. resume=true additionally sets the script's resume arg (e.g. from).
+  async retryRun(resume = false) {
+    const run = this.selectedRun;
+    const wf = this.workflows.find((w) => w.name === run?.name);
+    if (!run || !wf) return;
+    const req = run.request || {};
+    const resumeArg = resume ? findResumeArg(wf.header, run) : null;
+    this.show("scripts");
+    await this.selectWorkflow(run.name, false);
+    for (const [k, v] of Object.entries(req.args || {})) {
+      if (v !== undefined && v !== null) this.argValues[k] = String(v);
+    }
+    if (resumeArg) this.argValues[resumeArg.name] = resumeArg.value;
+    this.runOpts.dry_run = Boolean(req.dry_run);
+    this.runOpts.model = req.model || "";
+    if (req.concurrency) this.runOpts.concurrency = req.concurrency;
+    this.runOpts.timeout_seconds = req.timeout_seconds ? String(req.timeout_seconds) : "";
+    const shortId = run.short_id || run.run_id.slice(-6);
+    this.retryNotice = `↻ 重跑自 #${shortId}：已预填上次参数与运行选项`
+      + `${resumeArg ? `；${resumeArg.name}=${resumeArg.value}（从该阶段续跑，跳过的阶段读脚本缓存）` : "（从头执行）"}`
+      + `${req.args ? "" : "；该运行未记录参数，按脚本默认值"}`
+      + `${run.phase ? `。上次结束于 ${run.phase}` : ""}`;
+    this.renderScriptDetail();
+  }
+
+  jumpToFailedStep() {
+    const failed = buildStepGraph(this.events, this.selectedRun).failed;
+    if (!failed) return;
+    this.focusedStep = failed.key;
+    this.expandedSteps.add(failed.key);
+    this.renderRunDetail(true);
+    this.$("wfRunDetail")?.querySelector(".wf-step-node.focused")?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 
   async cancelRun(runId) {
@@ -1285,6 +1461,7 @@ export class WorkflowPaneController {
       </div>
       ${d.description ? `<div class="muted xs">${esc(d.description)}</div>` : ""}
       ${valHTML}
+      ${this.retryNotice ? `<div class="wf-retry-notice xs"><span>${esc(this.retryNotice)}</span><button class="btn ghost xs" type="button" data-wf-dismiss-retry="1" title="关闭">×</button></div>` : ""}
       <div class="wf-section-title">参数</div>
       ${argsHTML}
       <div class="wf-section-title">运行选项</div>
@@ -1402,13 +1579,95 @@ export class WorkflowPaneController {
         </div>`
       : "";
 
-    const eventsHTML = this.events.length
-      ? this.events.map((ev) => `<div class="wf-event-row">
+    const graph = buildStepGraph(this.events, r);
+    const wf = this.workflows.find((w) => w.name === r.name);
+    const req = r.request || null;
+    const resumeArg = wf ? findResumeArg(wf.header, r) : null;
+    const failedRun = !active && ["error", "timeout", "stalled", "cancelled"].includes(r.outcome);
+    const retryBtns = !active && wf
+      ? `<button class="btn sm" type="button" data-wf-retry="rerun" title="带上次的参数与运行选项重新启动">↻ 重跑</button>`
+        + (resumeArg ? `<button class="btn primary sm" type="button" data-wf-retry="resume" title="${esc(resumeArg.name)}=${esc(resumeArg.value)}">⤿ 从 ${esc(resumeArg.value)} 续跑</button>` : "")
+      : "";
+    const argsChips = req && Object.keys(req.args || {}).length
+      ? Object.entries(req.args).map(([k, v]) => {
+          const sv = String(v ?? "");
+          return `<span class="wf-arg-chip" title="${esc(k)}=${esc(sv)}"><b>${esc(k)}</b>=${esc(sv.length > 24 ? `${sv.slice(0, 24)}…` : sv)}</span>`;
+        }).join("")
+      : "";
+    const failureHTML = failedRun
+      ? `<div class="wf-failure-box">
+          <div class="wf-failure-head">
+            <b>${r.outcome === "cancelled" ? "运行已停止" : "运行失败"}</b>
+            <div class="wf-editor-actions">
+              ${graph.failed ? `<button class="btn ghost sm" type="button" data-wf-jump-step="1">定位失败步骤</button>` : ""}
+              ${retryBtns}
+            </div>
+          </div>
+          <div class="muted xs wf-failure-meta">
+            ${r.phase ? `结束阶段 <code>${esc(r.phase)}</code>` : ""}
+            ${graph.failed ? ` · 失败步骤 <b>${esc(graph.failed.label)}</b>${graph.failed.role ? `（${esc(graph.failed.role)}）` : ""}` : ""}
+            · 已耗时 ${esc(fmtDurationMs(r.duration_ms) || "-")} · 已消耗 ${fmtShortNum(r.total_tokens)} tok
+          </div>
+          ${r.error ? `<pre class="wf-failure-err">${esc(r.error)}</pre>` : ""}
+          ${wf && !req ? '<div class="muted xs">该运行未记录参数，重跑将按脚本默认值预填。</div>' : ""}
+          ${!wf ? `<div class="muted xs">未找到脚本「${esc(r.name)}」，无法从这里重跑。</div>` : ""}
+        </div>`
+      : "";
+
+    const evLine = (ev) => `<div class="wf-event-row">
           <span class="wf-ev-time muted">${esc(fmtTime(ev.ts))}</span>
           <span class="badge ${eventTypeBadgeClass(ev.type)}">${esc(ev.type || "log")}</span>
-          ${ev.phase ? `<span class="wf-ev-phase-tag">${esc(ev.phase)}</span>` : ""}
           <span class="wf-ev-msg">${esc(ev.message || (ev.data ? JSON.stringify(ev.data) : ""))}</span>
-        </div>`).join("")
+        </div>`;
+    const eventsHTML = this.events.length
+      ? this.events.map(evLine).join("")
+      : '<div class="muted xs" style="padding:8px">暂无事件</div>';
+
+    const stepsHTML = graph.groups.length
+      ? `<div class="wf-steps">${graph.groups.map((g) => {
+          const others = g.others.filter((ev) => ev.type !== "world_run_heartbeat");
+          const logsOpen = this.expandedPhaseLogs.has(g.key);
+          const nodesHTML = g.agents.map((n) => {
+            const open = this.expandedSteps.has(n.key) || n.key === this.focusedStep;
+            const meta = [
+              n.endedAt ? fmtDurationMs(n.durationMs) : "",
+              n.tokens ? `${fmtShortNum(n.tokens)} tok` : "",
+              n.toolCalls ? `${n.toolCalls} tools` : "",
+              n.llmTurns ? `${n.llmTurns} 轮` : "",
+            ].filter(Boolean).join(" · ");
+            return `<div class="wf-step-node ${n.status}${n.key === this.focusedStep ? " focused" : ""}" data-wf-step="${esc(n.key)}">
+              <button class="wf-step-node-head" type="button" data-wf-step-toggle="${esc(n.key)}" title="${esc(n.key)}">
+                <span class="wf-step-icon">${STEP_ICON[n.status]}</span>
+                <span class="wf-step-label">${esc(n.label)}</span>
+                ${n.role ? `<span class="badge">${esc(n.role)}</span>` : ""}
+                <span class="muted xs wf-step-meta">${esc(meta)}</span>
+              </button>
+              ${open ? `<div class="wf-step-detail">
+                ${n.error ? `<pre class="wf-failure-err">${esc(n.error)}</pre>` : ""}
+                ${n.budget ? '<div class="alert-bar">token 预算耗尽</div>' : ""}
+                <div class="muted xs">开始 ${esc(fmtTime(n.startedAt))}${n.endedAt ? ` · 结束 ${esc(fmtTime(n.endedAt))}` : ""}${n.schemaRetries ? ` · schema 重试 ${n.schemaRetries}` : ""}</div>
+                ${n.events.length ? `<div class="wf-step-events">${n.events.slice(-40).map(evLine).join("")}</div>` : '<div class="muted xs">无明细事件</div>'}
+              </div>` : ""}
+            </div>`;
+          }).join("");
+          const othersHTML = others.length
+            ? `<button class="btn ghost xs wf-step-others-toggle" type="button" data-wf-phase-logs="${esc(g.key)}">${logsOpen ? "▾" : "▸"} ${others.length} 条事件（world / log / artifact…）</button>`
+              + (logsOpen ? `<div class="wf-step-events">${others.slice(0, 80).map(evLine).join("")}${others.length > 80 ? `<div class="muted xs">…还有 ${others.length - 80} 条，见原始时间线</div>` : ""}</div>` : "")
+            : "";
+          const gMeta = [
+            g.agents.length ? `${g.agents.length} agent` : "",
+            g.tokens ? `${fmtShortNum(g.tokens)} tok` : "",
+            g.startedAt && g.endedAt ? fmtDurationMs(new Date(g.endedAt) - new Date(g.startedAt)) : "",
+          ].filter(Boolean).join(" · ");
+          return `<section class="wf-step-phase ${g.status}" data-wf-phase="${esc(g.name)}">
+            <header class="wf-step-phase-head">
+              <span class="wf-step-dot"></span><b>${esc(g.name)}</b>
+              <span class="muted xs wf-step-meta">${esc(gMeta)}</span>
+              <span class="badge wf-step-status-${g.status}">${STEP_STATUS_LABEL[g.status] || esc(g.status)}</span>
+            </header>
+            <div class="wf-step-body">${nodesHTML}${othersHTML}${!nodesHTML && !othersHTML ? '<div class="muted xs">无事件</div>' : ""}</div>
+          </section>`;
+        }).join("")}</div>`
       : '<div class="muted xs" style="padding:8px">暂无事件</div>';
 
     det.innerHTML = `<div class="ov-card wf-run-detail-card">
@@ -1417,6 +1676,7 @@ export class WorkflowPaneController {
         <div class="wf-card-badges">
           ${r.trigger_source ? `<span class="badge">${esc(r.trigger_source)}</span>` : ""}
           <span class="badge ${outcomeBadgeClass(r.outcome)}">${esc(r.outcome)}</span>
+          ${failedRun ? "" : retryBtns}
         </div>
       </div>
       <div class="ov-stats wf-run-stats">
@@ -1425,13 +1685,16 @@ export class WorkflowPaneController {
         <div class="ov-stat"><b>${r.agent_calls || 0}</b><span class="muted xs">Agents</span></div>
         <div class="ov-stat"><b>${r.world_calls || 0}</b><span class="muted xs">World</span></div>
       </div>
-      ${r.phase ? `<div class="muted xs">当前阶段：<code>${esc(r.phase)}</code></div>` : ""}
-      ${r.error ? `<div class="alert-bar">${esc(r.error)}</div>` : ""}
+      ${argsChips ? `<div class="wf-run-args"><span class="muted xs">参数</span>${argsChips}</div>` : ""}
+      ${active && r.phase ? `<div class="muted xs">当前阶段：<code>${esc(r.phase)}</code></div>` : ""}
+      ${failureHTML}
+      <div class="wf-section-title">步骤</div>
+      ${stepsHTML}
       <div class="wf-section-title">产物 (${artifacts.length})</div>
       ${artifactsHTML}
       ${artifactPreviewHTML}
-      <div class="wf-section-title">事件时间线 (${this.eventsTotal || this.events.length})</div>
-      <div class="wf-timeline">${eventsHTML}</div>
+      <button class="btn ghost xs" type="button" data-wf-toggle-raw="1">${this.showRawEvents ? "▾" : "▸"} 原始事件时间线 (${this.eventsTotal || this.events.length})</button>
+      ${this.showRawEvents ? `<div class="wf-timeline">${eventsHTML}</div>` : ""}
     </div>`;
 
     const nextTimeline = det.querySelector(".wf-timeline");

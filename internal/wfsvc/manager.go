@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"mime"
 	"net/http"
 	"os"
@@ -44,6 +45,7 @@ const (
 	maxRetainedFinishedRuns = 100
 	heartbeatThrottle       = 2 * time.Second
 	runStartupTimeout       = 5 * time.Second
+	runRequestFile          = "request.json"
 	runStartupPollInterval  = 2 * time.Millisecond
 	eventsScanMaxTokenSize  = 4 << 20 // 4 MiB
 )
@@ -135,6 +137,7 @@ type RunView struct {
 	WorldCalls       int64                     `json:"world_calls"`
 	PrimaryArtifact  string                    `json:"primary_artifact,omitempty"`
 	Artifacts        []workflow.ArtifactRecord `json:"artifacts,omitempty"`
+	Request          *RunRequest               `json:"request,omitempty"`
 	EventCount       int                       `json:"event_count"`
 	Live             bool                      `json:"live"`
 }
@@ -796,6 +799,7 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*RunView, error
 			DisableFindings: disableFindings,
 			StartedAt:       time.Now().UTC(),
 			Live:            true,
+			Request:         &RunRequest{Args: maps.Clone(req.Args), DryRun: req.DryRun, Concurrency: concurrency, TimeoutSeconds: req.TimeoutSeconds, Model: req.Model},
 		},
 		cancel: runCancel,
 		done:   make(chan struct{}),
@@ -894,6 +898,13 @@ func (m *Manager) StartRun(ctx context.Context, req RunRequest) (*RunView, error
 	}
 	m.mu.Unlock()
 	m.startMu.Unlock()
+
+	// RunSummary does not persist args; sidecar the request so a failed run can be re-launched with its inputs.
+	if raw, jerr := json.MarshalIndent(startedView.Request, "", "  "); jerr == nil {
+		if werr := writeFileAtomic(filepath.Join(outDir, runRequestFile), raw); werr != nil {
+			m.log.Warn("persist run request failed", "run_id", runID, "err", werr)
+		}
+	}
 
 	m.emitWire(WireEvent{
 		Kind:    EventRunStarted,
@@ -1706,6 +1717,11 @@ func asInt64(v any) (int64, bool) {
 
 func cloneRunView(v RunView) RunView {
 	v.Artifacts = slices.Clone(v.Artifacts)
+	if v.Request != nil {
+		req := *v.Request
+		req.Args = maps.Clone(req.Args)
+		v.Request = &req
+	}
 	return v
 }
 
@@ -1868,10 +1884,11 @@ func loadHistoricalRun(runDir, runID, workDir string) (RunView, bool) {
 				AgentCalls:       sum.AgentCalls,
 				WorldCalls:       sum.WorldCalls,
 				PrimaryArtifact:  sum.PrimaryArtifact,
-				Artifacts:        sum.Artifacts,
-				EventCount:       countFileLines(eventsPath),
-				Live:             false,
-			}
+			Artifacts:        sum.Artifacts,
+			EventCount:       countFileLines(eventsPath),
+			Live:             false,
+			Request:          readRunRequest(runDir),
+		}
 			if v.Outcome == workflow.OutcomeRunning && !isRunLockAlive(runDir) {
 				v.Outcome = workflow.OutcomeError
 				v.Error = cmp.Or(v.Error, "interrupted")
@@ -1894,6 +1911,7 @@ func loadHistoricalRun(runDir, runID, workDir string) (RunView, bool) {
 		Error:      "interrupted",
 		EventCount: len(events),
 		Live:       false,
+		Request:    readRunRequest(runDir),
 	}
 	if idx := strings.LastIndexByte(runID, '-'); idx >= 0 && idx+1 < len(runID) {
 		v.ShortID = runID[idx+1:]
@@ -1916,6 +1934,20 @@ func loadHistoricalRun(runDir, runID, workDir string) (RunView, bool) {
 		v.DurationMS = v.FinishedAt.Sub(v.StartedAt).Milliseconds()
 	}
 	return v, true
+}
+
+// readRunRequest loads the request.json sidecar StartRun writes next to summary.json.
+func readRunRequest(runDir string) *RunRequest {
+	raw, err := os.ReadFile(filepath.Join(runDir, runRequestFile))
+	if err != nil {
+		return nil
+	}
+	var req RunRequest
+	if err := json.Unmarshal(raw, &req); err != nil || (len(req.Args) == 0 && !req.DryRun && req.Concurrency == 0 && req.TimeoutSeconds == 0 && req.Model == "") {
+		return nil
+	}
+	req.Args = maps.Clone(req.Args)
+	return &req
 }
 
 func isRunLockAlive(runDir string) bool {
