@@ -219,7 +219,22 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: var(--p
   font-size: 12px;
 }
 .msg-body p { margin: 0 0 8px; }
-.msg-body p:last-child { margin-bottom: 0; }
+.msg-body > :last-child, .wf-artifact-md > :last-child { margin-bottom: 0; }
+.msg-body > :first-child, .wf-artifact-md > :first-child { margin-top: 0; }
+.msg-body :is(h1,h2,h3,h4,h5,h6) { margin: 14px 0 6px; line-height: 1.3; }
+.msg-body h1 { font-size: 19px; }
+.msg-body h2 { font-size: 17px; }
+.msg-body h3 { font-size: 15px; }
+.msg-body :is(h4,h5,h6) { font-size: 14px; }
+.msg-body :is(ul,ol) { margin: 0 0 8px; padding-left: 22px; }
+.msg-body blockquote, .wf-artifact-md blockquote { margin: 0 0 8px; padding: 2px 12px; border-left: 3px solid var(--border); color: var(--muted); }
+.msg-body a, .wf-artifact-md a { color: var(--primary); }
+.msg-body hr, .wf-artifact-md hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+.code-wrap pre code { padding: 0; background: none; border-radius: 0; }
+.table-wrap { max-width: 100%; overflow-x: auto; margin: 8px 0; }
+.table-wrap table { border-collapse: collapse; font-size: 12.5px; }
+.table-wrap :is(th,td) { border: 1px solid var(--border); padding: 5px 10px; text-align: left; vertical-align: top; }
+.table-wrap th { background: var(--surface-2); font-weight: 600; white-space: nowrap; }
 .code-wrap { position: relative; margin: 8px 0; }
 .code-wrap pre {
   margin: 0;
@@ -613,11 +628,11 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: var(--p
   word-break: break-word;
 }
 .wf-artifact-md { font-size: 12.5px; line-height: 1.5; word-break: break-word; }
-.wf-artifact-md h2, .wf-artifact-md h3, .wf-artifact-md h4, .wf-artifact-md h5 { margin: 8px 0 4px; }
+.wf-artifact-md :is(h1,h2,h3,h4,h5,h6) { margin: 8px 0 4px; }
 .wf-artifact-md p { margin: 4px 0; }
-.wf-artifact-md ul { margin: 4px 0; padding-left: 18px; }
+.wf-artifact-md :is(ul,ol) { margin: 4px 0; padding-left: 18px; }
 .wf-artifact-md pre {
-  margin: 6px 0;
+  margin: 0;
   padding: 8px;
   border-radius: 6px;
   background: var(--surface-2);
@@ -625,7 +640,6 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: var(--p
   overflow-x: auto;
   font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
-.wf-artifact-md hr { border: none; border-top: 1px solid var(--border); margin: 8px 0; }
 .wf-timeline {
   display: flex;
   flex-direction: column;

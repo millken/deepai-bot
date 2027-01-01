@@ -1,6 +1,7 @@
 import { SwarmPaneController } from "/swarm.js";
 import { WorkflowPaneController } from "/workflow.js";
 import { FindingsPaneController } from "/findings.js";
+import { renderMarkdown } from "/markdown.js";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -142,25 +143,6 @@ function updateWorkflowIndicators() {
     dot.classList.toggle("run", activeCount > 0);
   }
   workflowPane.renderRail($("railWorkflows"));
-}
-
-function renderMarkdown(raw) {
-  const blocks = [];
-  let text = String(raw ?? "").replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    const idx = blocks.push({ lang, code }) - 1;
-    return `\x00CODE${idx}\x00`;
-  });
-  let html = esc(text)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
-    .split(/\n\n+/)
-    .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
-    .join("");
-  html = html.replace(/\x00CODE(\d+)\x00/g, (_, i) => {
-    const b = blocks[Number(i)];
-    return `<div class="code-wrap"><button class="copy-btn" data-copy-code="${i}">Copy</button><pre><code>${esc(b.code)}</code></pre></div>`;
-  });
-  return html;
 }
 
 function appendMessageEl(role, content, meta = {}) {
@@ -1250,8 +1232,8 @@ function bindUI() {
     await api(`/v1/bots/${encodeURIComponent(state.currentBot)}/sessions/${encodeURIComponent(state.activeSession.id)}/cancel`, { method: "POST" });
   });
 
-  $("chatLog").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-copy-code]");
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest?.("[data-copy-code]");
     if (!btn) return;
     const pre = btn.parentElement.querySelector("pre code");
     if (pre) navigator.clipboard.writeText(pre.textContent || "");

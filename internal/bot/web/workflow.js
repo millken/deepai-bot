@@ -1,3 +1,5 @@
+import { renderMarkdown } from "/markdown.js";
+
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
@@ -103,70 +105,6 @@ function eventTypeBadgeClass(type) {
     case "finish": return "wf-ev-finish";
     default: return "wf-ev-log";
   }
-}
-
-function renderArtifactMarkdown(raw) {
-  const blocks = [];
-  let src = String(raw ?? "").replace(/\r\n/g, "\n").replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    const idx = blocks.push({ lang, code }) - 1;
-    return `\x00CODE${idx}\x00`;
-  });
-
-  const lines = src.split("\n");
-  const out = [];
-  let inList = false;
-  const closeList = () => {
-    if (inList) {
-      out.push("</ul>");
-      inList = false;
-    }
-  };
-  const inlineFmt = (s) =>
-    esc(s)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
-
-  for (const line of lines) {
-    const codeMatch = line.match(/^\x00CODE(\d+)\x00$/);
-    if (codeMatch) {
-      closeList();
-      out.push(line);
-      continue;
-    }
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      closeList();
-      const lvl = Math.min(4, heading[1].length + 1);
-      out.push(`<h${lvl}>${inlineFmt(heading[2])}</h${lvl}>`);
-      continue;
-    }
-    const li = line.match(/^\s*[-*]\s+(.+)$/);
-    if (li) {
-      if (!inList) {
-        out.push("<ul>");
-        inList = true;
-      }
-      out.push(`<li>${inlineFmt(li[1])}</li>`);
-      continue;
-    }
-    if (!line.trim()) {
-      closeList();
-      continue;
-    }
-    if (/^\s*---+\s*$/.test(line)) {
-      closeList();
-      out.push("<hr>");
-      continue;
-    }
-    closeList();
-    out.push(`<p>${inlineFmt(line)}</p>`);
-  }
-  closeList();
-
-  return out.join("\n").replace(/\x00CODE(\d+)\x00/g, (_, i) => {
-    const b = blocks[Number(i)];
-    return `<pre><code>${esc(b.code)}</code></pre>`;
-  });
 }
 
 function encodeRelPath(relPath) {
@@ -1176,7 +1114,7 @@ export class WorkflowPaneController {
     }
     const isMD = this.artifactKind === "markdown" || /\.mdx?$/i.test(this.artifactPath);
     if (isMD) {
-      return `<div class="wf-artifact-md">${renderArtifactMarkdown(this.artifactContent)}</div>`;
+      return `<div class="wf-artifact-md">${renderMarkdown(this.artifactContent)}</div>`;
     }
     return `<pre class="wf-artifact-pre">${esc(this.artifactContent)}</pre>`;
   }
