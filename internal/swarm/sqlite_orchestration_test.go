@@ -518,3 +518,37 @@ func memberStatus(t *testing.T, mgr *Manager, swarmID, name string) string {
 	}
 	return ""
 }
+
+func TestBoardTextSkipsControlAndCaps(t *testing.T) {
+	mgr, err := NewManager(Options{DataDir: t.TempDir(), Host: newFakeHost(), StallThreshold: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+	st, err := mgr.EnsureSwarm("bot", "sess_board", t.TempDir(), "board", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.ChannelOp(st.ID, "coordinator", "create", "design", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.PostMessage(st.ID, "coordinator", MainChannel, "plan ready"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.PostMessage(st.ID, "user", "design", "side note"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := mgr.BoardText(st.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[coordinator#main] plan ready\n[user#design] side note\n"; got != want {
+		t.Fatalf("BoardText = %q, want %q", got, want)
+	}
+	if capped, _ := mgr.BoardText(st.ID, 1); capped != "[coordinator#main] plan ready\n" {
+		t.Fatalf("capped BoardText = %q", capped)
+	}
+	if _, err := mgr.BoardText("missing", 0); !errors.Is(err, ErrSwarmNotFound) {
+		t.Fatalf("missing swarm err = %v", err)
+	}
+}

@@ -3,11 +3,7 @@ package findings
 import (
 	"cmp"
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
-	"io/fs"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -115,11 +111,11 @@ func (s *Service) maybeEnqueueObserver(ctx context.Context, ev EventRef, canonDi
 
 	switch ev.Plane {
 	case PlaneSwarm:
-		if ev.CompletedEdge && ev.HasReviewerPost && ev.SwarmID != "" {
+		if ev.CompletedEdge && ev.HasReviewerPost && ev.SwarmID != "" && s.cfg.SwarmBoard != nil {
 			gates = append(gates, gate{
 				signalKind: SignalSideObservation,
 				load: func() (string, error) {
-					return readSwarmBoardText(s.cfg.SwarmDBPath, ev.SwarmID)
+					return s.cfg.SwarmBoard.SwarmBoardText(ctx, ev.SwarmID, maxBoardScanBytes)
 				},
 			})
 		}
@@ -217,59 +213,6 @@ func (s *Service) loadTurnTranscript(ctx context.Context, sessionID string, star
 		b.WriteByte('\n')
 	}
 	return b.String(), nil
-}
-
-func readSwarmBoardText(swarmDBPath, swarmID string) (string, error) {
-	swarmDBPath = strings.TrimSpace(swarmDBPath)
-	swarmID = strings.TrimSpace(swarmID)
-	if swarmDBPath == "" || swarmID == "" {
-		return "", nil
-	}
-	if _, err := os.Stat(swarmDBPath); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", nil
-		}
-		return "", err
-	}
-	db, err := sql.Open("sqlite", swarmDBPath+sqliteDSNParams)
-	if err != nil {
-		return "", err
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-
-	rows, err := db.Query(
-		`SELECT agent, channel, text FROM swarm_messages WHERE swarm_id = ? AND control_json = '' ORDER BY seq ASC`,
-		swarmID,
-	)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-
-	var b strings.Builder
-	for rows.Next() {
-		var agent, channel, text string
-		if err := rows.Scan(&agent, &channel, &text); err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(text) == "" {
-			continue
-		}
-		b.WriteString("[")
-		b.WriteString(agent)
-		if channel != "" {
-			b.WriteString("#")
-			b.WriteString(channel)
-		}
-		b.WriteString("] ")
-		b.WriteString(text)
-		b.WriteByte('\n')
-		if b.Len() >= maxBoardScanBytes {
-			break
-		}
-	}
-	return b.String(), rows.Err()
 }
 
 func (s *Service) runObserverWorker(ctx context.Context) {

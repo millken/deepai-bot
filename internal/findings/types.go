@@ -352,6 +352,12 @@ type SkillValidator interface {
 	Validate(ctx context.Context, botID, name, content string) error
 }
 
+// SwarmBoardReader renders a swarm's public board as "[agent#channel] text" lines
+// (control messages omitted), truncated once maxBytes is reached.
+type SwarmBoardReader interface {
+	SwarmBoardText(ctx context.Context, swarmID string, maxBytes int) (string, error)
+}
+
 // SwarmLauncher starts a fix swarm for a finding via the host orchestrator.
 type SwarmLauncher interface {
 	LaunchFixSwarm(ctx context.Context, f Finding, prompt string, disableFindings bool) (sessionID, swarmID string, err error)

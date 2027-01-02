@@ -211,6 +211,27 @@ func (v *FindingsSkillValidator) Validate(ctx context.Context, botID, name, cont
 	return nil
 }
 
+// FindingsSwarmBoard exposes swarm board text to the findings observer without
+// letting findings depend on the swarm storage schema.
+type FindingsSwarmBoard struct {
+	m *Manager
+}
+
+func NewFindingsSwarmBoard(m *Manager) *FindingsSwarmBoard {
+	return &FindingsSwarmBoard{m: m}
+}
+
+func (b *FindingsSwarmBoard) SwarmBoardText(_ context.Context, swarmID string, maxBytes int) (string, error) {
+	if b == nil || b.m == nil {
+		return "", nil
+	}
+	sm := b.m.Swarm()
+	if sm == nil {
+		return "", nil
+	}
+	return sm.BoardText(swarmID, maxBytes)
+}
+
 // FindingsSwarmLauncher creates a fix session + swarm via swarm_bridge.go.
 type FindingsSwarmLauncher struct {
 	m *Manager

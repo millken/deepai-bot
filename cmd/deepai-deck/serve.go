@@ -172,7 +172,7 @@ func runServe(ctx context.Context, f serveFlags) error {
 		fCfg := findings.Config{
 			DBPath:         filepath.Join(deckHome(), "findings.db"),
 			AppHome:        deckHome(),
-			SwarmDBPath:    swarm.SwarmDBPath(deckHome()),
+			SwarmBoard:     bot.NewFindingsSwarmBoard(mgr),
 			Loader:         bot.NewFindingsSessionLoader(rt.Store),
 			Secrets:        withFindingsBotsEnum(bot.NewFindingsSecretEnumerator(rt.Secrets), rt.Store),
 			Models:         bot.NewFindingsModelResolver(rt.Runtime),

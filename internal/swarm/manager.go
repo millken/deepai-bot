@@ -1790,6 +1790,28 @@ func (m *Manager) hasIsolatedMembersLocked(e *swarmEntry) bool {
 	return false
 }
 
+// BoardText renders the public board as "[agent#channel] text" lines for the
+// findings observer, skipping control messages and stopping at maxBytes.
+func (m *Manager) BoardText(swarmID string, maxBytes int) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.swarms[swarmID]
+	if e == nil {
+		return "", ErrSwarmNotFound
+	}
+	var b strings.Builder
+	for _, msg := range e.messages {
+		if msg.Control != nil || strings.TrimSpace(msg.Text) == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "[%s#%s] %s\n", msg.Agent, ChannelOf(msg.Channel), msg.Text)
+		if maxBytes > 0 && b.Len() >= maxBytes {
+			break
+		}
+	}
+	return b.String(), nil
+}
+
 // ReadBoard reads visible posts after since and updates the caller's read cursor
 // (unless reader is "" for non-mutating external HTTP observation).
 func (m *Manager) ReadBoard(swarmID, reader string, since int64, limit int, channel string) ([]BoardMessage, int64, string, error) {
