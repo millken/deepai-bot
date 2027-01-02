@@ -172,7 +172,7 @@ func runServe(ctx context.Context, f serveFlags) error {
 		fCfg := findings.Config{
 			DBPath:         filepath.Join(deckHome(), "findings.db"),
 			AppHome:        deckHome(),
-			SwarmBoardsDir: filepath.Join(deckHome(), "swarms"),
+			SwarmDBPath:    swarm.SwarmDBPath(deckHome()),
 			Loader:         bot.NewFindingsSessionLoader(rt.Store),
 			Secrets:        withFindingsBotsEnum(bot.NewFindingsSecretEnumerator(rt.Secrets), rt.Store),
 			Models:         bot.NewFindingsModelResolver(rt.Runtime),
@@ -388,6 +388,11 @@ func runServe(ctx context.Context, f serveFlags) error {
 			slog.Warn("scheduler shutdown", "err", err)
 		}
 		stopSched()
+	}
+	// Stop background swarm workers before closing bot.Manager so workers do not
+	// wake a closed manager or hit a torn-down loopback HTTP server.
+	if swarmMgr != nil {
+		swarmMgr.Close()
 	}
 	// Cancel running turns and let them persist before the streams that
 	// report them are torn down, so connected clients receive turn_end.

@@ -40,7 +40,7 @@ type Config struct {
 	DBPath          string
 	AppHome         string
 	FindingsModel   string
-	SwarmBoardsDir  string
+	SwarmDBPath     string
 	Loader          SessionMessageLoader
 	Secrets         SecretEnumerator
 	Models          ModelResolver
@@ -82,8 +82,8 @@ func NewService(cfg Config) (*Service, error) {
 			cfg.AppHome = filepath.Join(h, "deck")
 		}
 	}
-	if cfg.SwarmBoardsDir == "" && cfg.AppHome != "" {
-		cfg.SwarmBoardsDir = filepath.Join(cfg.AppHome, "swarms")
+	if cfg.SwarmDBPath == "" && cfg.AppHome != "" {
+		cfg.SwarmDBPath = filepath.Join(cfg.AppHome, "swarms.db")
 	}
 	st, err := OpenStore(cfg.DBPath, cfg.AppHome)
 	if err != nil {

@@ -2,7 +2,6 @@ package swarm
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -58,11 +57,15 @@ func TestCheckStallsEmptyBoardNoPanicAndOversizedLine(t *testing.T) {
 	}
 	mgr.Close()
 
-	// Remove board.jsonl while members.json retains HeadSeq > 0.
-	boardPath := filepath.Join(dataDir, "swarms", st.ID, "board.jsonl")
-	if err := os.Remove(boardPath); err != nil {
+	// Clear swarm_messages in swarms.db while swarms.head_seq remains > 0.
+	store, err := openSQLiteStore(SwarmDBPath(dataDir))
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.db.Exec("DELETE FROM swarm_messages WHERE swarm_id = ?", st.ID); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.close()
 
 	mgr2, err := NewManager(Options{
 		DataDir:        dataDir,
@@ -79,19 +82,32 @@ func TestCheckStallsEmptyBoardNoPanicAndOversizedLine(t *testing.T) {
 	mgr2.checkStalls(now)
 	mgr2.checkStalls(now.Add(time.Second))
 
-	// Verify readBoardMessages reads past a line larger than 8 MiB without losing subsequent messages.
-	hugePath := filepath.Join(t.TempDir(), "huge_board.jsonl")
-	m1, _ := json.Marshal(BoardMessage{Seq: 1, Agent: "user", Channel: MainChannel, Text: strings.Repeat("x", 9*1024*1024)})
-	m2, _ := json.Marshal(BoardMessage{Seq: 2, Agent: "coordinator", Channel: MainChannel, Text: "after huge"})
-	if err := os.WriteFile(hugePath, append(append(m1, '\n'), append(m2, '\n')...), 0o600); err != nil {
+	// Verify swarms.db stores and reloads messages & transcripts larger than 8 MiB without truncation.
+	hugeStore, err := openSQLiteStore(SwarmDBPath(t.TempDir()))
+	if err != nil {
 		t.Fatal(err)
 	}
-	msgs, err := readBoardMessages(hugePath)
-	if err != nil {
-		t.Fatalf("readBoardMessages: %v", err)
+	defer hugeStore.close()
+	if err := hugeStore.saveSwarm(&SwarmState{ID: "sw_huge", Status: SwarmActive, CreatedAt: now, UpdatedAt: now}, nil); err != nil {
+		t.Fatal(err)
 	}
-	if len(msgs) != 2 || msgs[1].Text != "after huge" {
-		t.Fatalf("expected 2 messages including trailing message, got len=%d", len(msgs))
+	hugeText := strings.Repeat("x", 9*1024*1024)
+	if err := hugeStore.appendMessage("sw_huge", BoardMessage{Seq: 1, Agent: "user", Channel: MainChannel, Text: hugeText, Time: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hugeStore.appendMessage("sw_huge", BoardMessage{Seq: 2, Agent: "coordinator", Channel: MainChannel, Text: "after huge", Time: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hugeStore.appendTranscript("sw_huge", "w1", TranscriptEntry{Time: now, Kind: "assistant", Text: hugeText}); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := hugeStore.loadMessages("sw_huge")
+	if err != nil || len(msgs) != 2 || len(msgs[0].Text) != len(hugeText) || msgs[1].Text != "after huge" {
+		t.Fatalf("loadMessages huge failed: len=%d err=%v", len(msgs), err)
+	}
+	tr, err := hugeStore.readTranscript("sw_huge", "w1", 10)
+	if err != nil || len(tr) != 1 || len(tr[0].Text) != len(hugeText) {
+		t.Fatalf("readTranscript huge failed: len=%d err=%v", len(tr), err)
 	}
 }
 

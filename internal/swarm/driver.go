@@ -1,7 +1,6 @@
 package swarm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -31,9 +30,12 @@ const (
 	PermEdit     = "edit"
 	PermFull     = "full"
 
-	cliKillGrace      = 3 * time.Second
-	cliWaitDelay      = 2 * time.Second
-	maxCLIOutputBytes = 32 * 1024 * 1024
+	cliKillGrace          = 3 * time.Second
+	cliWaitDelay          = 2 * time.Second
+	maxCLIOutputBytes     = 32 * 1024 * 1024
+	maxBoardMessageBytes  = 128 * 1024
+	maxPromptMessageBytes = 32 * 1024
+	maxInboxPromptBytes   = 192 * 1024
 )
 
 // NativeTurnRequest runs one in-process deepai/pkg/agent turn for a worker.
@@ -82,10 +84,23 @@ type Host interface {
 	PublishSwarmEvent(botID, coordinatorSessionID string, evt SwarmWireEvent)
 }
 
+// BotDriverChecker is optionally implemented by Host to enforce per-bot tool
+// allowlist restrictions against external CLI subprocess drivers.
+type BotDriverChecker interface {
+	CheckBotDriverAllowed(ctx context.Context, botID, driver string) error
+}
+
+// CoordinatorHistoryProvider is optionally implemented by Host so fork="coordinator"
+// can seed a newly spawned worker with the coordinator's prior exploration context.
+type CoordinatorHistoryProvider interface {
+	CoordinatorHistory(botID, sessionID string) []models.Message
+}
+
 type cliSpec struct {
 	driver         string
 	binary         string
 	supportsResume bool
+	supportsRO     bool
 	build          func(req cliExecReq) []string
 	parse          func(stdout string) (result, sessionID string, err error)
 }
@@ -96,6 +111,7 @@ type cliExecReq struct {
 	permission string
 	sessionID  string
 	model      string
+	extraDirs  []string
 }
 
 var cliSpecs = map[string]cliSpec{
@@ -103,6 +119,7 @@ var cliSpecs = map[string]cliSpec{
 		driver:         DriverClaude,
 		binary:         "claude",
 		supportsResume: true,
+		supportsRO:     true,
 		build: func(req cliExecReq) []string {
 			args := []string{"-p", req.prompt, "--output-format", "stream-json", "--verbose"}
 			switch req.permission {
@@ -112,6 +129,9 @@ var cliSpecs = map[string]cliSpec{
 				args = append(args, "--permission-mode", "acceptEdits")
 			case PermFull:
 				args = append(args, "--permission-mode", "bypassPermissions")
+			}
+			for _, dir := range req.extraDirs {
+				args = append(args, "--add-dir", dir)
 			}
 			if req.sessionID != "" {
 				args = append(args, "--resume", req.sessionID)
@@ -127,6 +147,7 @@ var cliSpecs = map[string]cliSpec{
 		driver:         DriverAgy,
 		binary:         "agy",
 		supportsResume: true,
+		supportsRO:     true,
 		build: func(req cliExecReq) []string {
 			args := []string{"-p", req.prompt, "--output-format", "stream-json"}
 			switch req.permission {
@@ -148,8 +169,9 @@ var cliSpecs = map[string]cliSpec{
 		parse: parseAgyOutput,
 	},
 	DriverCodex: {
-		driver: DriverCodex,
-		binary: "codex",
+		driver:     DriverCodex,
+		binary:     "codex",
+		supportsRO: true,
 		build: func(req cliExecReq) []string {
 			args := []string{"exec", req.prompt, "--json"}
 			if req.permission == PermReadOnly {
@@ -162,8 +184,9 @@ var cliSpecs = map[string]cliSpec{
 		parse: parseNDJSON,
 	},
 	DriverOpenCode: {
-		driver: DriverOpenCode,
-		binary: "opencode",
+		driver:     DriverOpenCode,
+		binary:     "opencode",
+		supportsRO: true,
 		build: func(req cliExecReq) []string {
 			args := []string{"run", "--format", "json"}
 			if req.permission == PermReadOnly {
@@ -180,8 +203,9 @@ var cliSpecs = map[string]cliSpec{
 		parse: parseNDJSON,
 	},
 	DriverCursor: {
-		driver: DriverCursor,
-		binary: "cursor-agent",
+		driver:     DriverCursor,
+		binary:     "cursor-agent",
+		supportsRO: false,
 		build: func(req cliExecReq) []string {
 			args := []string{"-p", req.prompt}
 			if req.permission != PermReadOnly {
@@ -196,6 +220,15 @@ var cliSpecs = map[string]cliSpec{
 }
 
 var cliDriverOrder = []string{DriverClaude, DriverAgy, DriverCodex, DriverOpenCode, DriverCursor}
+
+// SupportsReadOnlyDriver reports whether driver enforces a non-interactive read-only mode.
+func SupportsReadOnlyDriver(driver string) bool {
+	if driver == DriverDeepAI {
+		return true
+	}
+	spec, ok := cliSpecs[driver]
+	return ok && spec.supportsRO
+}
 
 // NormalizeDriver normalizes driver aliases ("antigravity" -> "agy", etc.).
 func NormalizeDriver(raw string) string {
@@ -296,6 +329,7 @@ var (
 		"--model": true, "--resume": true, "--conversation": true,
 		"--mode": true, "--agent": true, "--effort": true,
 		"--max-turns": true, "--json-schema": true, "--settings": true,
+		"--add-dir": true,
 	}
 )
 
@@ -339,8 +373,9 @@ func probeUserShell() shellProfile {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, shell, "-ic", script.String())
+	cmd.Dir = os.TempDir()
 	cmd.Stdin = nil
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.WaitDelay = time.Second
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
@@ -375,7 +410,6 @@ func parseShellProbeOutput(out string) shellProfile {
 				continue
 			}
 			val = strings.TrimSpace(val)
-			// Strip bash "alias name='...'" wrapper if present.
 			if after, isBash := strings.CutPrefix(val, "alias "+name+"="); isBash {
 				if words := splitShellWords(after); len(words) == 1 {
 					val = words[0]
@@ -541,13 +575,13 @@ func mergePath(cur, extra string) string {
 	var parts []string
 	add := func(raw string) {
 		for _, p := range filepath.SplitList(raw) {
-			if p == "" {
+			if p == "" || !filepath.IsAbs(p) {
 				continue
 			}
 			c := filepath.Clean(p)
 			if !seen[c] {
 				seen[c] = true
-				parts = append(parts, p)
+				parts = append(parts, c)
 			}
 		}
 	}
@@ -565,16 +599,22 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
+// lookPathIn resolves an executable strictly against absolute PATH directories,
+// refusing empty (".") or relative segments so untrusted repositories/worktrees
+// cannot hijack CLI driver execution.
 func lookPathIn(binary, pathEnv string) (string, error) {
 	if strings.ContainsRune(binary, os.PathSeparator) {
+		if !filepath.IsAbs(binary) {
+			return "", exec.ErrNotFound
+		}
 		if fi, err := os.Stat(binary); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
 			return binary, nil
 		}
 		return "", exec.ErrNotFound
 	}
 	for _, dir := range filepath.SplitList(pathEnv) {
-		if dir == "" {
-			dir = "."
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
 		}
 		cand := filepath.Join(dir, binary)
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
@@ -762,8 +802,6 @@ func runCLISubprocess(ctx context.Context, binary string, args []string, workDir
 	case err = <-waitCh:
 		outWriter.FlushLine()
 		if errors.Is(err, exec.ErrWaitDelay) {
-			// Main CLI exited, but a background child inherited stdout/stderr.
-			// Terminate any lingering children in the process group.
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
 				err = nil
@@ -830,14 +868,16 @@ func parseClaudeOutput(stdout string) (string, string, error) {
 		if single.Result != "" {
 			return single.Result, single.SessionID, nil
 		}
+		if single.Type != "" {
+			return "", single.SessionID, nil
+		}
 		return trimmed, single.SessionID, nil
 	}
 	var sid, lastResult string
 	var lastErr error
-	sc := bufio.NewScanner(strings.NewReader(trimmed))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	var sawEvent bool
+	for rawLine := range strings.Lines(trimmed) {
+		line := strings.TrimSpace(rawLine)
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
@@ -845,10 +885,13 @@ func parseClaudeOutput(stdout string) (string, string, error) {
 		if json.Unmarshal([]byte(line), &ev) != nil {
 			continue
 		}
+		if ev.Type != "" || ev.SessionID != "" || ev.Result != "" || ev.IsError {
+			sawEvent = true
+		}
 		if ev.SessionID != "" {
 			sid = ev.SessionID
 		}
-		if ev.Type == "result" || ev.IsError {
+		if ev.Type == "result" || ev.IsError || ev.Result != "" {
 			if ev.IsError {
 				lastErr = errors.New(ev.errMsg())
 			} else if ev.Result != "" {
@@ -862,6 +905,9 @@ func parseClaudeOutput(stdout string) (string, string, error) {
 	}
 	if lastResult != "" {
 		return lastResult, sid, nil
+	}
+	if sawEvent {
+		return "", sid, nil
 	}
 	return trimmed, sid, nil
 }
@@ -917,15 +963,14 @@ func parseAgyOutput(stdout string) (string, string, error) {
 		if txt := strings.TrimSpace(single.text()); txt != "" {
 			return txt, single.id(), nil
 		}
-		return trimmed, single.id(), nil
+		return "", single.id(), nil
 	}
 	var sid, finalRes string
 	var deltaBuf strings.Builder
 	var lastErr error
-	sc := bufio.NewScanner(strings.NewReader(trimmed))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	var sawEvent bool
+	for rawLine := range strings.Lines(trimmed) {
+		line := strings.TrimSpace(rawLine)
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
@@ -940,6 +985,9 @@ func parseAgyOutput(stdout string) (string, string, error) {
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil {
 			continue
+		}
+		if ev.Event != "" || ev.ConversationID != "" {
+			sawEvent = true
 		}
 		if ev.ConversationID != "" {
 			sid = ev.ConversationID
@@ -970,22 +1018,29 @@ func parseAgyOutput(stdout string) (string, string, error) {
 	if txt := strings.TrimSpace(deltaBuf.String()); txt != "" {
 		return txt, sid, nil
 	}
+	if sawEvent {
+		return "", sid, nil
+	}
 	return trimmed, sid, nil
 }
 
 func parseNDJSON(stdout string) (string, string, error) {
-	sc := bufio.NewScanner(strings.NewReader(stdout))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return "", "", nil
+	}
 	var lastText, sessionID string
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
+	var sawEvent bool
+	for rawLine := range strings.Lines(trimmed) {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
 		}
 		var obj map[string]any
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			continue
 		}
+		sawEvent = true
 		for _, k := range []string{"session_id", "sessionID", "thread_id", "conversation_id"} {
 			if sid, ok := obj[k].(string); ok && sid != "" {
 				sessionID = sid
@@ -1003,10 +1058,34 @@ func parseNDJSON(stdout string) (string, string, error) {
 			}
 		}
 	}
-	if lastText == "" {
-		lastText = strings.TrimSpace(stdout)
+	if lastText == "" && !sawEvent {
+		lastText = trimmed
 	}
 	return lastText, sessionID, nil
+}
+
+func capBoardText(s string) string {
+	if len(s) <= maxBoardMessageBytes {
+		return s
+	}
+	return models.TruncateBytes(s, maxBoardMessageBytes) +
+		fmt.Sprintf("\n… [truncated on board from %d bytes; full output preserved in member transcript]", len(s))
+}
+
+func capPromptPostText(s string) string {
+	if len(s) <= maxPromptMessageBytes {
+		return s
+	}
+	return models.TruncateBytes(s, maxPromptMessageBytes) +
+		fmt.Sprintf(" … [truncated %d bytes; use read_board for full post]", len(s)-maxPromptMessageBytes)
+}
+
+func shortOneLine(s string, maxRunes int) string {
+	flat := strings.Join(strings.Fields(s), " ")
+	if runes := []rune(flat); len(runes) > maxRunes {
+		return string(runes[:maxRunes]) + "…"
+	}
+	return flat
 }
 
 func formatBoardSliceForPrompt(msgs []BoardMessage, allMsgs []BoardMessage, peers map[string]*MemberState, member *MemberState) string {
@@ -1036,32 +1115,68 @@ func formatBoardSliceForPrompt(msgs []BoardMessage, allMsgs []BoardMessage, peer
 		if len(expanded) > 0 {
 			b.WriteString("Referenced earlier posts:\n")
 			for _, em := range expanded {
-				fmt.Fprintf(&b, "- #%d [%s] %s: %s\n", em.Seq, ChannelOf(em.Channel), em.Agent, em.Text)
+				fmt.Fprintf(&b, "- #%d [%s] %s: %s\n", em.Seq, ChannelOf(em.Channel), em.Agent, capPromptPostText(em.Text))
 			}
 			b.WriteString("\n")
 		}
 	}
 	b.WriteString("Unread board messages:\n")
 	for _, m := range msgs {
-		fmt.Fprintf(&b, "- #%d [%s] %s: %s\n", m.Seq, ChannelOf(m.Channel), m.Agent, m.Text)
+		fmt.Fprintf(&b, "- #%d [%s] %s: %s\n", m.Seq, ChannelOf(m.Channel), m.Agent, capPromptPostText(m.Text))
 	}
-	// Surface peer worktree paths & branches so readonly reviewers know where to inspect commits.
-	var peerHints []string
-	for _, pm := range peers {
-		if pm.Name == member.Name || pm.Killed || pm.Branch == "" {
+
+	// Render full active swarm roster (including reviewers, critics, architects, and
+	// coordinator, plus worktree paths/branches) so agents know whom to @mention for
+	// multi-round discussion, review handoff, and verification.
+	peerNames := make([]string, 0, len(peers))
+	for name, pm := range peers {
+		if pm == nil || pm.Name == member.Name || pm.Killed {
 			continue
 		}
-		peerHints = append(peerHints, fmt.Sprintf("  - %s: branch=%s work_dir=%s", pm.Name, pm.Branch, pm.WorkDir))
+		peerNames = append(peerNames, name)
 	}
-	slices.Sort(peerHints)
-	if len(peerHints) > 0 {
-		b.WriteString("\nActive peer worktrees:\n")
-		for _, h := range peerHints {
-			b.WriteString(h)
+	slices.SortFunc(peerNames, func(a, b string) int {
+		if a == "coordinator" {
+			return -1
+		}
+		if b == "coordinator" {
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	if len(peerNames) > 0 {
+		b.WriteString("\nActive swarm roster (mention via @name to collaborate/review):\n")
+		for _, name := range peerNames {
+			pm := peers[name]
+			perm := pm.Permission
+			if perm == "" && pm.Role == "coordinator" {
+				perm = "coordinator"
+			}
+			var meta []string
+			meta = append(meta, "role="+pm.Role)
+			if perm != "" {
+				meta = append(meta, "perm="+perm)
+			}
+			if pm.Branch != "" {
+				meta = append(meta, "branch="+pm.Branch)
+			}
+			if pm.WorkDir != "" && (pm.Branch != "" || pm.WorkDir != member.WorkDir) {
+				meta = append(meta, "work_dir="+pm.WorkDir)
+			}
+			line := fmt.Sprintf("  - @%s [%s]", pm.Name, strings.Join(meta, ", "))
+			if brief := shortOneLine(pm.Brief, 110); brief != "" {
+				line += ": " + brief
+			}
+			b.WriteString(line)
 			b.WriteByte('\n')
 		}
 	}
-	return b.String()
+
+	out := b.String()
+	if len(out) > maxInboxPromptBytes {
+		out = models.TruncateBytes(out, maxInboxPromptBytes) + "\n… [inbox truncated; call read_board for earlier messages]\n"
+	}
+	return out
 }
 
 func summarizeCLIActivity(line string) string {
@@ -1069,7 +1184,6 @@ func summarizeCLIActivity(line string) string {
 	if err := json.Unmarshal([]byte(line), &obj); err != nil {
 		return ""
 	}
-	// agy stream-json events.
 	if ev, ok := obj["event"].(string); ok && ev != "" {
 		switch ev {
 		case "init":
@@ -1106,7 +1220,6 @@ func summarizeCLIActivity(line string) string {
 		}
 		return ""
 	}
-	// claude / generic NDJSON events.
 	if t, ok := obj["type"].(string); ok && t != "" {
 		if t == "system" {
 			if sub, _ := obj["subtype"].(string); sub == "init" {
@@ -1127,10 +1240,7 @@ func summarizeCLIActivity(line string) string {
 							if inp, ok := item["input"].(map[string]any); ok {
 								for _, k := range []string{"file_path", "path", "command", "pattern"} {
 									if s, ok := inp[k].(string); ok && strings.TrimSpace(s) != "" {
-										detail = strings.Join(strings.Fields(s), " ")
-										if r := []rune(detail); len(r) > 48 {
-											detail = string(r[:48]) + "…"
-										}
+										detail = shortOneLine(s, 48)
 										break
 									}
 								}

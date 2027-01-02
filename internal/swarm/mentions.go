@@ -44,6 +44,24 @@ func ChannelOf(ch string) string {
 	return ch
 }
 
+// IsReadOnlyRole reports whether a dynamic role name denotes a non-mutating
+// review, critique, architecture, audit, verification, or observation agent.
+func IsReadOnlyRole(role string) bool {
+	r := strings.ToLower(strings.TrimSpace(role))
+	switch r {
+	case "reviewer", "review", "auditor", "audit", "critic", "verifier",
+		"architect", "advisor", "observer", "narrator", "monitor",
+		"skeptic", "judge", "arbiter", "red-team", "redteam":
+		return true
+	}
+	for _, suffix := range []string{"-reviewer", "-review", "-auditor", "-critic", "-verifier", "-observer"} {
+		if strings.HasSuffix(r, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isNameRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
 }
@@ -91,14 +109,49 @@ func matchesMemberToken(lowerText, lowerName string) bool {
 	return false
 }
 
-func stripQuotedLines(text string) string {
-	if !strings.Contains(text, ">") {
+func fenceMarker(trimmed string) string {
+	switch {
+	case strings.HasPrefix(trimmed, "```"):
+		n := 0
+		for n < len(trimmed) && trimmed[n] == '`' {
+			n++
+		}
+		return trimmed[:n]
+	case strings.HasPrefix(trimmed, "~~~"):
+		n := 0
+		for n < len(trimmed) && trimmed[n] == '~' {
+			n++
+		}
+		return trimmed[:n]
+	default:
+		return ""
+	}
+}
+
+func stripQuotedAndFencedLines(text string) string {
+	if !strings.Contains(text, ">") && !strings.Contains(text, "```") && !strings.Contains(text, "~~~") {
 		return text
 	}
 	var b strings.Builder
 	b.Grow(len(text))
+	openFence := ""
 	for line := range strings.Lines(text) {
-		if strings.HasPrefix(strings.TrimLeft(line, " \t"), ">") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if openFence != "" {
+			if strings.HasPrefix(trimmed, openFence) && strings.TrimSpace(trimmed[len(openFence):]) == "" {
+				openFence = ""
+			}
+			continue
+		}
+		if fm := fenceMarker(trimmed); fm != "" {
+			rest := trimmed[len(fm):]
+			// Single-line fence like ```@foo``` vs multi-line opening fence.
+			if !strings.Contains(strings.TrimRight(rest, "\r\n"), fm) {
+				openFence = fm
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, ">") {
 			continue
 		}
 		b.WriteString(line)
@@ -108,10 +161,10 @@ func stripQuotedLines(text string) string {
 
 // MentionsOf extracts direct member mentions (including numbered copy prefixes
 // like @worker -> worker-1), @all broadcast, and @#channel mentions.
-// Markdown blockquote lines (starting with '>') are ignored so quoting earlier
-// messages does not accidentally re-wake peers.
+// Markdown blockquote lines (starting with '>') and fenced code blocks are
+// ignored so quoting or pasting code decorators does not accidentally wake peers.
 func MentionsOf(text string, memberNames []string) (direct []string, all bool, channels []string) {
-	lower := strings.ToLower(stripQuotedLines(text))
+	lower := strings.ToLower(stripQuotedAndFencedLines(text))
 	for _, name := range memberNames {
 		if matchesMemberToken(lower, strings.ToLower(name)) {
 			direct = append(direct, name)
@@ -156,16 +209,16 @@ func extractChannelMentions(lower string) []string {
 }
 
 // EffectiveChannels resolves a member's channel subscriptions from its role.
+// Global observer roles (coordinator, narrator, monitor) always see all channels.
 func EffectiveChannels(role string, stored []string) []string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "coordinator", "narrator", "monitor":
+		return []string{AllChannels}
+	}
 	if len(stored) > 0 {
 		return slices.Clone(stored)
 	}
-	switch role {
-	case "coordinator", "narrator", "monitor":
-		return []string{AllChannels}
-	default:
-		return nil
-	}
+	return nil
 }
 
 // MemberSees reports whether a member with role and subscriptions can see msgCh.

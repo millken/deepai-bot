@@ -48,7 +48,7 @@ func TestWebAssetsAndWorkspacesAndSwarmHTTP(t *testing.T) {
 		path string
 		want string
 	}{
-		{"/", "DeepAI App"},
+		{"/", "DeepAI Deck"},
 		{"/styles.css", ".swarm-pane"},
 		{"/app.js", "SwarmPaneController"},
 		{"/swarm.js", "renderMentionGraph"},

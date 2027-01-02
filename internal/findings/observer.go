@@ -1,13 +1,13 @@
 package findings
 
 import (
-	"bufio"
 	"cmp"
 	"context"
+	"database/sql"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -119,7 +119,7 @@ func (s *Service) maybeEnqueueObserver(ctx context.Context, ev EventRef, canonDi
 			gates = append(gates, gate{
 				signalKind: SignalSideObservation,
 				load: func() (string, error) {
-					return readSwarmBoardText(s.cfg.SwarmBoardsDir, ev.SwarmID)
+					return readSwarmBoardText(s.cfg.SwarmDBPath, ev.SwarmID)
 				},
 			})
 		}
@@ -219,55 +219,57 @@ func (s *Service) loadTurnTranscript(ctx context.Context, sessionID string, star
 	return b.String(), nil
 }
 
-type boardLine struct {
-	Agent   string `json:"agent"`
-	Channel string `json:"channel,omitempty"`
-	Text    string `json:"text"`
-}
-
-func readSwarmBoardText(boardsDir, swarmID string) (string, error) {
-	if boardsDir == "" || swarmID == "" {
+func readSwarmBoardText(swarmDBPath, swarmID string) (string, error) {
+	swarmDBPath = strings.TrimSpace(swarmDBPath)
+	swarmID = strings.TrimSpace(swarmID)
+	if swarmDBPath == "" || swarmID == "" {
 		return "", nil
 	}
-	if strings.ContainsAny(swarmID, "/\\") || swarmID == "." || swarmID == ".." || strings.Contains(swarmID, "..") {
-		return "", fmt.Errorf("%w: invalid swarm id %q", ErrInvalidInput, swarmID)
+	if _, err := os.Stat(swarmDBPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
 	}
-	path := filepath.Join(boardsDir, swarmID, "board.jsonl")
-	f, err := os.Open(path)
+	db, err := sql.Open("sqlite", swarmDBPath+sqliteDSNParams)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	rows, err := db.Query(
+		`SELECT agent, channel, text FROM swarm_messages WHERE swarm_id = ? AND control_json = '' ORDER BY seq ASC`,
+		swarmID,
+	)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
 
 	var b strings.Builder
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64<<10), maxBoardScanBytes)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	for rows.Next() {
+		var agent, channel, text string
+		if err := rows.Scan(&agent, &channel, &text); err != nil {
+			return "", err
 		}
-		var entry boardLine
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			continue
-		}
-		if strings.TrimSpace(entry.Text) == "" {
+		if strings.TrimSpace(text) == "" {
 			continue
 		}
 		b.WriteString("[")
-		b.WriteString(entry.Agent)
-		if entry.Channel != "" {
+		b.WriteString(agent)
+		if channel != "" {
 			b.WriteString("#")
-			b.WriteString(entry.Channel)
+			b.WriteString(channel)
 		}
 		b.WriteString("] ")
-		b.WriteString(entry.Text)
+		b.WriteString(text)
 		b.WriteByte('\n')
+		if b.Len() >= maxBoardScanBytes {
+			break
+		}
 	}
-	if err := sc.Err(); err != nil {
-		return "", err
-	}
-	return b.String(), nil
+	return b.String(), rows.Err()
 }
 
 func (s *Service) runObserverWorker(ctx context.Context) {

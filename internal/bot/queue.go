@@ -134,6 +134,20 @@ func (b *steerBuffer) CloseAndDrain() []agent.SteerMessage {
 	return out
 }
 
+func mergeQueueMeta(base, extra map[string]string) map[string]string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(extra))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
 func normalizeSendMode(raw string) (string, error) {
 	m := strings.ToLower(strings.TrimSpace(raw))
 	switch m {
@@ -224,6 +238,7 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 		s.mu.Unlock()
 		return nil, err
 	}
+	mergedMeta := mergeQueueMeta(opts.Metadata, attMeta)
 	if s.turn != nil {
 		switch mode {
 		case SendModeReject:
@@ -267,7 +282,7 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 				Content:                  resolvedContent,
 				Model:                    model,
 				Images:                   resolvedImages,
-				Metadata:                 attMeta,
+				Metadata:                 mergedMeta,
 				DisableSelfTrain:         opts.DisableSelfTrain,
 				DisableFindings:          opts.DisableFindings,
 				transientDisableFindings: opts.transientDisableFindings,
@@ -294,6 +309,24 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 			}, nil
 
 		case SendModeQueue:
+			// Coalesce bursty background swarm wakeups arriving while Coordinator is busy
+			// into a single follow-up turn so multi-agent reports do not trigger turn storms.
+			if mergedMeta["source"] == "swarm" {
+				for i := len(s.queue) - 1; i >= 0; i-- {
+					if s.queue[i].Metadata["source"] == "swarm" {
+						if len(s.queue[i].Content) < 64*1024 {
+							s.queue[i].Content += "\n\n" + resolvedContent
+						}
+						if opts.DisableFindings {
+							s.queue[i].DisableFindings = true
+						}
+						s.lastUsed = time.Now().UTC()
+						qID := s.queue[i].ID
+						s.mu.Unlock()
+						return &SendResult{SessionID: id, Queued: true, QueueID: qID, Position: i + 1}, nil
+					}
+				}
+			}
 			if len(s.queue) >= MaxSessionQueueDepth {
 				s.mu.Unlock()
 				return nil, ErrQueueFull
@@ -303,7 +336,7 @@ func (m *Manager) SubmitForBot(botID, id string, req SendRequest, opts SendOptio
 				Content:                  resolvedContent,
 				Model:                    model,
 				Images:                   resolvedImages,
-				Metadata:                 attMeta,
+				Metadata:                 mergedMeta,
 				DisableSelfTrain:         opts.DisableSelfTrain,
 				DisableFindings:          opts.DisableFindings,
 				transientDisableFindings: opts.transientDisableFindings,

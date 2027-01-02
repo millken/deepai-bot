@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -126,7 +128,7 @@ func newSwarmCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			base := resolveCLIAppAddr(addr)
-			resp, err := appAPIRequest(http.MethodGet, base+"/v1/swarms/"+args[0], resolveCLIToken(), "", nil)
+			resp, err := appAPIRequest(http.MethodGet, base+"/v1/swarms/"+url.PathEscape(args[0]), resolveCLIToken(), "", nil)
 			if err != nil {
 				return err
 			}
@@ -178,7 +180,9 @@ func newSwarmCmd() *cobra.Command {
 				if !strings.HasPrefix(evt.Type, "swarm_") {
 					continue
 				}
-				if sid, _ := evt.Swarm["swarm_id"].(string); sid != "" && sid != targetID {
+				sid1, _ := evt.Swarm["swarm_id"].(string)
+				sid2, _ := evt.Swarm["id"].(string)
+				if sid := cmp.Or(sid1, sid2); sid != "" && sid != targetID {
 					continue
 				}
 				fmt.Println(data)
@@ -421,11 +425,12 @@ func newBoardCmd() *cobra.Command {
 			if base == "" || swarmID == "" || memTok == "" {
 				return errors.New("DEEPAI_SWARM_URL, DEEPAI_SWARM_ID, and DEEPAI_SWARM_TOKEN must be set")
 			}
-			url := fmt.Sprintf("%s/v1/swarms/%s/messages?since=%d", base, swarmID, since)
+			q := url.Values{"since": []string{fmt.Sprintf("%d", since)}}
 			if channel != "" {
-				url += "&channel=" + channel
+				q.Set("channel", channel)
 			}
-			resp, err := appAPIRequest(http.MethodGet, url, "", memTok, nil)
+			reqURL := fmt.Sprintf("%s/v1/swarms/%s/messages?%s", base, url.PathEscape(swarmID), q.Encode())
+			resp, err := appAPIRequest(http.MethodGet, reqURL, "", memTok, nil)
 			if err != nil {
 				return err
 			}
@@ -452,7 +457,7 @@ func newBoardCmd() *cobra.Command {
 			if base == "" || swarmID == "" || memTok == "" {
 				return errors.New("DEEPAI_SWARM_URL, DEEPAI_SWARM_ID, and DEEPAI_SWARM_TOKEN must be set")
 			}
-			resp, err := appAPIRequest(http.MethodPost, base+"/v1/swarms/"+swarmID+"/messages", "", memTok, map[string]string{
+			resp, err := appAPIRequest(http.MethodPost, base+"/v1/swarms/"+url.PathEscape(swarmID)+"/messages", "", memTok, map[string]string{
 				"text":    strings.Join(args, " "),
 				"channel": channel,
 			})

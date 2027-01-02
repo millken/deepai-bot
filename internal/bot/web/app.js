@@ -818,7 +818,7 @@ function notifySwarmEnd(s, coordSessionID) {
 
 function notifySwarmAlert(a, coordSessionID) {
   if (!a?.text) return;
-  const swarmID = swarmPane.snapshot?.id;
+  const swarmID = a.swarm_id || swarmPane.snapshot?.id;
   notify({
     kind: a.kind === "stall" ? "warn" : "err",
     title: `蜂群告警：${a.kind || "alert"}${a.member ? ` @${a.member}` : ""}`,
@@ -895,12 +895,16 @@ function handleEvent(e, sub = "") {
   if (!e || !e.type) return;
   if (e.type === "swarm_updated" || e.type === "swarm_message" || e.type === "swarm_alert") {
     if (sub && sub !== "*" && state.wsGlobalSubscribed) return;
+    const matchesActiveSession = Boolean(state.activeSession && e.session_id === state.activeSession.id);
+    const matchesOpenSwarm = Boolean(swarmPane.snapshot?.id && (e.swarm?.id === swarmPane.snapshot.id || e.swarm?.swarm_id === swarmPane.snapshot.id));
     if (e.type === "swarm_updated") {
-      swarmPane.applyUpdated(e.swarm);
+      if (matchesActiveSession || matchesOpenSwarm) {
+        swarmPane.applyUpdated(e.swarm);
+        if (swarmPane.isOpen()) workflowPane.hide();
+      }
       notifySwarmEnd(e.swarm, e.session_id);
-      if (swarmPane.isOpen()) workflowPane.hide();
       refreshSwarms();
-      if (state.activeSession && e.session_id === state.activeSession.id && e.swarm?.id) {
+      if (matchesActiveSession && e.swarm?.id) {
         state.activeSession.swarm_id = e.swarm.id;
         $("headerSwarmDot").classList.remove("hidden");
       }
@@ -908,7 +912,9 @@ function handleEvent(e, sub = "") {
     } else if (e.type === "swarm_message") {
       swarmPane.applyMessage(e.swarm);
     } else {
-      swarmPane.applyAlert(e.swarm);
+      if (matchesOpenSwarm || (matchesActiveSession && !swarmPane.snapshot?.id)) {
+        swarmPane.applyAlert(e.swarm);
+      }
       notifySwarmAlert(e.swarm, e.session_id);
     }
     return;

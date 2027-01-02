@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -9,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,11 +26,14 @@ var (
 	ErrForbidden      = errors.New("swarm permission denied")
 )
 
+const maxShardedSpawn = 16
+
 // Options configures the Swarm Manager.
 type Options struct {
-	DataDir        string // Root dir holding swarms/<id> and worktrees/<id>
+	DataDir        string // Root dir holding swarms.db and worktrees/<id>
+	DBPath         string // Optional override for swarms.db path (defaults to <DataDir>/swarms.db)
 	Host           Host
-	ServerURL      string // Loopback URL injected into CLI workers as DEEPAI_SWARM_URL
+	ServerURL      string // Loopback URL injected into writable CLI workers as DEEPAI_SWARM_URL
 	StallInterval  time.Duration
 	StallThreshold time.Duration
 	TurnTimeout    time.Duration // Per-turn wall-clock timeout (default 20m)
@@ -40,7 +43,6 @@ type Options struct {
 }
 
 type swarmEntry struct {
-	dir         string
 	state       *SwarmState
 	plan        *Plan
 	messages    []BoardMessage
@@ -50,6 +52,7 @@ type swarmEntry struct {
 	pending     map[string]bool
 	cancels     map[string]context.CancelFunc
 	nativeHist  map[string][]models.Message
+	forkSummary map[string]string
 	memberTurns map[string]int
 	totalTurns  int
 	lastStall   string // dedup key (headSeq + errorSignature)
@@ -57,26 +60,28 @@ type swarmEntry struct {
 	coordParked bool
 }
 
-// Manager owns all active/persisted swarms, their wake router, and the
-// deterministic zero-token stall detector.
+// Manager owns all active/persisted swarms backed by swarms.db, their wake
+// router, and the deterministic zero-token stall detector.
 type Manager struct {
-	opts Options
-	log  *slog.Logger
+	opts  Options
+	log   *slog.Logger
+	store *sqliteStore
 
-	baseCtx context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+	baseCtx   context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 
 	mu        sync.Mutex
 	config    SwarmConfig
 	swarms    map[string]*swarmEntry
-	bySession map[string]string // coordinator session_id -> swarm_id
+	bySession map[string]string // coordinator session_id -> latest swarm_id
 }
 
-// NewManager creates a Manager, reloads persisted swarms from disk, and starts
-// the background StallDetector goroutine.
+// NewManager opens swarms.db, reloads persisted swarms, and starts the
+// background StallDetector goroutine.
 func NewManager(opts Options) (*Manager, error) {
-	if strings.TrimSpace(opts.DataDir) == "" {
+	if strings.TrimSpace(opts.DataDir) == "" && strings.TrimSpace(opts.DBPath) == "" {
 		return nil, errors.New("swarm: DataDir is required")
 	}
 	if opts.StallInterval <= 0 {
@@ -98,25 +103,36 @@ func NewManager(opts Options) (*Manager, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	dbPath := strings.TrimSpace(opts.DBPath)
+	if dbPath == "" {
+		dbPath = SwarmDBPath(opts.DataDir)
+	}
+	store, err := openSQLiteStore(dbPath)
+	if err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
 		opts:      opts,
 		log:       log,
+		store:     store,
 		baseCtx:   ctx,
 		cancel:    cancel,
 		swarms:    map[string]*swarmEntry{},
 		bySession: map[string]string{},
 	}
-	m.loadConfigFromDisk()
-	m.loadFromDisk()
+	m.loadConfigFromStore()
+	if err := m.loadFromStore(); err != nil {
+		_ = store.close()
+		cancel()
+		return nil, err
+	}
 	m.wg.Go(m.stallLoop)
 	return m, nil
 }
 
-func (m *Manager) configPath() string { return filepath.Join(m.opts.DataDir, "swarm_config.json") }
-
-func (m *Manager) loadConfigFromDisk() {
-	cfg, ok, err := readJSONFile[SwarmConfig](m.configPath())
+func (m *Manager) loadConfigFromStore() {
+	cfg, ok, err := m.store.loadConfig()
 	if err != nil || !ok {
 		return
 	}
@@ -149,6 +165,9 @@ func (m *Manager) normalizeRoleConfig(rc RoleModelConfig) (RoleModelConfig, erro
 	case "", PermReadOnly, PermEdit, PermFull:
 	default:
 		return RoleModelConfig{}, fmt.Errorf("invalid permission %q (expected readonly, edit, or full)", rc.Permission)
+	}
+	if rc.Permission == PermReadOnly && rc.Driver != "" && !SupportsReadOnlyDriver(rc.Driver) {
+		return RoleModelConfig{}, fmt.Errorf("driver %q does not support readonly mode", rc.Driver)
 	}
 	return rc, nil
 }
@@ -208,14 +227,14 @@ func (m *Manager) GetConfig() SwarmConfig {
 	return m.config
 }
 
-// SetConfig validates, persists, and replaces the global Swarm configuration.
+// SetConfig validates, persists to swarms.db, and replaces the global Swarm configuration.
 func (m *Manager) SetConfig(cfg SwarmConfig) (SwarmConfig, error) {
 	clean, err := m.validateConfig(cfg)
 	if err != nil {
 		return SwarmConfig{}, err
 	}
 	m.mu.Lock()
-	if err := writeJSONFile(m.configPath(), clean); err != nil {
+	if err := m.store.saveConfig(clean); err != nil {
 		m.mu.Unlock()
 		return SwarmConfig{}, err
 	}
@@ -271,85 +290,84 @@ func (m *Manager) SetSwarmConfig(swarmID string, override *SwarmConfig) (*SwarmC
 	return clean, nil
 }
 
-// Close cancels all running workers and waits for background goroutines to stop.
+// Close cancels all running workers, waits for background goroutines, and closes swarms.db.
 func (m *Manager) Close() {
-	m.cancel()
-	m.mu.Lock()
-	for _, e := range m.swarms {
-		for _, fn := range e.cancels {
-			fn()
+	m.closeOnce.Do(func() {
+		m.cancel()
+		m.mu.Lock()
+		for _, e := range m.swarms {
+			for _, fn := range e.cancels {
+				fn()
+			}
 		}
-	}
-	m.mu.Unlock()
-	m.wg.Wait()
+		m.mu.Unlock()
+		m.wg.Wait()
+		_ = m.store.close()
+	})
 }
 
-func (m *Manager) swarmsDir() string    { return filepath.Join(m.opts.DataDir, "swarms") }
 func (m *Manager) worktreesDir() string { return filepath.Join(m.opts.DataDir, "worktrees") }
 
-func (m *Manager) loadFromDisk() {
-	entries, err := os.ReadDir(m.swarmsDir())
+func (m *Manager) loadFromStore() error {
+	loaded, err := m.store.loadAllSwarms()
 	if err != nil {
-		return
+		return err
 	}
-	for _, de := range entries {
-		if !de.IsDir() {
+	for _, item := range loaded {
+		st := item.state
+		if st == nil || st.ID == "" {
 			continue
-		}
-		dir := filepath.Join(m.swarmsDir(), de.Name())
-		st, ok, err := readJSONFile[*SwarmState](filepath.Join(dir, "members.json"))
-		if err != nil || !ok || st == nil || st.ID == "" {
-			continue
-		}
-		msgs, rerr := readBoardMessages(filepath.Join(dir, "board.jsonl"))
-		if rerr != nil {
-			m.log.Warn("swarm: read board.jsonl failed", "swarm", st.ID, "err", rerr)
-		}
-		plan, hasPlan, _ := readJSONFile[*Plan](filepath.Join(dir, "plan.json"))
-		if !hasPlan {
-			plan = nil
 		}
 		if st.Members == nil {
 			st.Members = map[string]*MemberState{}
 		}
-		// Any member that was mid-turn before restart comes back as stopped so
-		// the next @mention cleanly revives it.
+		dirty := false
 		for _, mem := range st.Members {
 			if mem.Status == StatusWorking {
 				mem.Status = StatusStopped
 				mem.Activity = ""
 				mem.TurnStartedAt = time.Time{}
+				dirty = true
 			} else if !mem.Killed && mem.LastError != "" && mem.Status == StatusWaiting {
 				mem.Status = StatusError
+				dirty = true
 			}
 		}
-		if len(msgs) > 0 && msgs[len(msgs)-1].Seq > st.HeadSeq {
-			st.HeadSeq = msgs[len(msgs)-1].Seq
+		if len(item.messages) > 0 && item.messages[len(item.messages)-1].Seq > st.HeadSeq {
+			st.HeadSeq = item.messages[len(item.messages)-1].Seq
+			dirty = true
 		}
 		se := &swarmEntry{
-			dir:         dir,
 			state:       st,
-			plan:        plan,
-			messages:    msgs,
+			plan:        item.plan,
+			messages:    item.messages,
 			workerBusy:  map[string]bool{},
 			workerDone:  map[string]chan struct{}{},
 			killing:     map[string]bool{},
 			pending:     map[string]bool{},
 			cancels:     map[string]context.CancelFunc{},
 			nativeHist:  map[string][]models.Message{},
+			forkSummary: map[string]string{},
 			memberTurns: map[string]int{},
+		}
+		if dirty {
+			m.persistStateLocked(se)
 		}
 		m.swarms[st.ID] = se
 		if st.CoordinatorSessionID != "" {
-			m.bySession[st.CoordinatorSessionID] = st.ID
+			// Later-created swarms supersede completed ones for the same session.
+			if prevID, exists := m.bySession[st.CoordinatorSessionID]; !exists || st.Status == SwarmActive || m.swarms[prevID] == nil || m.swarms[prevID].state.Status != SwarmActive {
+				m.bySession[st.CoordinatorSessionID] = st.ID
+			}
 		}
 	}
+	return nil
 }
 
 func (m *Manager) persistStateLocked(e *swarmEntry) {
 	e.state.UpdatedAt = time.Now().UTC()
-	if err := writeJSONFile(filepath.Join(e.dir, "members.json"), e.state); err != nil {
-		m.log.Warn("swarm: persist members.json failed", "swarm", e.state.ID, "err", err)
+	if err := m.store.saveSwarm(e.state, e.plan); err != nil {
+		m.log.Warn("swarm: persist state failed", "swarm", e.state.ID, "err", err)
 	}
 }
 
@@ -363,7 +381,7 @@ type edgeMeta struct {
 func hasNewReviewerPostLocked(e *swarmEntry) (bool, int64) {
 	var maxSeq int64
 	for _, mem := range e.state.Members {
-		if mem.Role == "reviewer" && mem.Posts > 0 && mem.LastPostSeq > e.state.LastReviewerObservedSeq {
+		if IsReadOnlyRole(mem.Role) && mem.Role != "coordinator" && mem.Posts > 0 && mem.LastPostSeq > e.state.LastReviewerObservedSeq {
 			if mem.LastPostSeq > maxSeq {
 				maxSeq = mem.LastPostSeq
 			}
@@ -422,11 +440,19 @@ func randomToken(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// SwarmIDForSession returns the swarm owned by coordinator sessionID, or "".
+// SwarmIDForSession returns the latest swarm owned by coordinator sessionID, or "".
 func (m *Manager) SwarmIDForSession(sessionID string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.bySession[sessionID]
+}
+
+// IsSwarmActive reports whether swarmID exists and is currently SwarmActive.
+func (m *Manager) IsSwarmActive(swarmID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.swarms[swarmID]
+	return e != nil && e.state.Status == SwarmActive
 }
 
 func (m *Manager) markDisableFindings(swarmID string) {
@@ -440,29 +466,38 @@ func (m *Manager) markDisableFindings(swarmID string) {
 
 // EnsureSwarm returns the existing swarm for coordinatorSessionID or creates a new one.
 func (m *Manager) EnsureSwarm(botID, coordinatorSessionID, workDir, title string, disableFindings bool) (*SwarmState, error) {
+	return m.ensureSwarm(botID, coordinatorSessionID, workDir, title, disableFindings, false)
+}
+
+func (m *Manager) ensureSwarm(botID, coordinatorSessionID, workDir, title string, disableFindings, rotateCompleted bool) (*SwarmState, error) {
 	m.mu.Lock()
-	if id, ok := m.bySession[coordinatorSessionID]; ok {
+	if id, ok := m.bySession[coordinatorSessionID]; ok && coordinatorSessionID != "" {
 		if e := m.swarms[id]; e != nil {
-			dirty := false
-			if title != "" && e.state.Title == "" {
-				e.state.Title = strings.TrimSpace(title)
-				dirty = true
+			if !(rotateCompleted && e.state.Status == SwarmCompleted && !m.hasWorkingMemberLocked(e)) {
+				dirty := false
+				if title != "" && e.state.Title == "" {
+					e.state.Title = strings.TrimSpace(title)
+					dirty = true
+				}
+				if disableFindings && !e.state.DisableFindings {
+					e.state.DisableFindings = true
+					dirty = true
+				}
+				if dirty {
+					m.persistStateLocked(e)
+				}
+				out := *e.state
+				m.mu.Unlock()
+				return &out, nil
 			}
-			if disableFindings && !e.state.DisableFindings {
-				e.state.DisableFindings = true
-				dirty = true
+			// Preserve monotonic DisableFindings taint across rotated swarms in the same session.
+			if e.state.DisableFindings {
+				disableFindings = true
 			}
-			if dirty {
-				m.persistStateLocked(e)
-			}
-			out := *e.state
-			m.mu.Unlock()
-			return &out, nil
 		}
 	}
 	now := time.Now().UTC()
 	id := fmt.Sprintf("sw_%s_%s", now.Format("20060102_150405"), randomToken(3))
-	dir := filepath.Join(m.swarmsDir(), id)
 	st := &SwarmState{
 		ID:                   id,
 		Title:                strings.TrimSpace(title),
@@ -488,7 +523,6 @@ func (m *Manager) EnsureSwarm(botID, coordinatorSessionID, workDir, title string
 		UpdatedAt: now,
 	}
 	se := &swarmEntry{
-		dir:         dir,
 		state:       st,
 		workerBusy:  map[string]bool{},
 		workerDone:  map[string]chan struct{}{},
@@ -496,11 +530,14 @@ func (m *Manager) EnsureSwarm(botID, coordinatorSessionID, workDir, title string
 		pending:     map[string]bool{},
 		cancels:     map[string]context.CancelFunc{},
 		nativeHist:  map[string][]models.Message{},
+		forkSummary: map[string]string{},
 		memberTurns: map[string]int{},
 	}
 	m.persistStateLocked(se)
 	m.swarms[id] = se
-	m.bySession[coordinatorSessionID] = id
+	if coordinatorSessionID != "" {
+		m.bySession[coordinatorSessionID] = id
+	}
 	out := *st
 	snap := m.snapshotLocked(se, 200, 0)
 	m.mu.Unlock()
@@ -527,23 +564,22 @@ func permissionRank(perm string) int {
 	}
 }
 
-// FinishSwarm marks a swarm completed, optionally posting a final [done] summary.
+// FinishSwarm marks a swarm completed, enforcing clean/merged worktrees first.
 func (m *Manager) FinishSwarm(swarmID, summary string) error {
-	return m.FinishSwarmAs(swarmID, "coordinator", summary)
+	return m.FinishSwarmWithForce(context.Background(), swarmID, "coordinator", summary, false)
 }
 
 // FinishSwarmAs marks a swarm completed after verifying caller is coordinator or user.
 func (m *Manager) FinishSwarmAs(swarmID, caller, summary string) error {
+	return m.FinishSwarmWithForce(context.Background(), swarmID, caller, summary, false)
+}
+
+// FinishSwarmWithForce completes a swarm. Unless force is true, it refuses if
+// any non-killed isolated git worktree still has uncommitted or unmerged work,
+// preventing premature completion before worker branches are merged into work_dir.
+func (m *Manager) FinishSwarmWithForce(ctx context.Context, swarmID, caller, summary string, force bool) error {
 	if !isPrivilegedSwarmCaller(caller) {
 		return fmt.Errorf("%w: %s cannot finish swarm", ErrForbidden, caller)
-	}
-	summary = strings.TrimSpace(summary)
-	if summary != "" {
-		text := summary
-		if !strings.HasPrefix(strings.ToLower(text), "[done]") {
-			text = "[done] " + text
-		}
-		_, _ = m.PostMessage(swarmID, "coordinator", MainChannel, text)
 	}
 	m.mu.Lock()
 	e := m.swarms[swarmID]
@@ -551,9 +587,77 @@ func (m *Manager) FinishSwarmAs(swarmID, caller, summary string) error {
 		m.mu.Unlock()
 		return ErrSwarmNotFound
 	}
+	baseDir := e.state.WorkDir
+	var isolated []MemberState
+	var activeCancels []context.CancelFunc
+	var activeDones []chan struct{}
+	for name, mem := range e.state.Members {
+		if name == "coordinator" || mem.Killed {
+			continue
+		}
+		if mem.WorkspaceMode == "share" || mem.WorkspaceMode == "branch" {
+			isolated = append(isolated, *mem)
+		}
+		if force {
+			delete(e.pending, name)
+			if fn := e.cancels[name]; fn != nil {
+				activeCancels = append(activeCancels, fn)
+			}
+			if dc := e.workerDone[name]; dc != nil {
+				activeDones = append(activeDones, dc)
+			}
+		} else if e.workerBusy[name] || mem.Status == StatusWorking {
+			m.mu.Unlock()
+			return fmt.Errorf("cannot finish swarm while member %q is still working (wait for turn completion or pass force=true)", name)
+		}
+	}
+	m.mu.Unlock()
+
+	if !force {
+		for i := range isolated {
+			if err := CheckWorkspaceClean(ctx, &isolated[i], baseDir); err != nil {
+				return fmt.Errorf("cannot finish swarm before landing %s's branch %s into %s: %w",
+					isolated[i].Name, isolated[i].Branch, baseDir, err)
+			}
+		}
+	} else {
+		for _, fn := range activeCancels {
+			fn()
+		}
+		for _, dc := range activeDones {
+			select {
+			case <-dc:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+
+	summary = strings.TrimSpace(summary)
+	if summary != "" {
+		text := summary
+		if !strings.HasPrefix(strings.ToLower(text), "[done]") {
+			text = "[done] " + text
+		}
+		// Self-targeted post: mentions inside the final summary must not wake
+		// workers whose worktrees are about to be removed.
+		_, _ = m.postMessageTarget(swarmID, "coordinator", MainChannel, text, "coordinator")
+	}
+
+	for i := range isolated {
+		_ = CleanupWorkspace(ctx, &isolated[i], baseDir, force)
+	}
+
+	m.mu.Lock()
+	e = m.swarms[swarmID]
+	if e == nil {
+		m.mu.Unlock()
+		return ErrSwarmNotFound
+	}
 	completedEdge := e.state.Status != SwarmCompleted
 	e.state.Status = SwarmCompleted
 	e.coordParked = false
+	clear(e.nativeHist)
 	meta := edgeMetaLocked(e, completedEdge)
 	m.persistStateLocked(e)
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
@@ -564,22 +668,145 @@ func (m *Manager) FinishSwarmAs(swarmID, caller, summary string) error {
 }
 
 // CompleteIfIdle transitions an active swarm to completed when Coordinator has
-// delivered a final answer without parking via swarm_wait and no workers are running.
+// delivered a final answer without parking via swarm_wait, no workers are running
+// or in an unhandled error state, and no isolated worktrees have unmerged changes.
 func (m *Manager) CompleteIfIdle(swarmID string) bool {
 	m.mu.Lock()
 	e := m.swarms[swarmID]
-	if e == nil || e.state.Status != SwarmActive || e.state.HeadSeq == 0 || e.coordParked || m.hasWorkingMemberLocked(e) {
+	if e == nil || e.state.Status != SwarmActive || e.state.HeadSeq == 0 || e.coordParked || m.completionBlockedLocked(e) {
+		m.mu.Unlock()
+		return false
+	}
+	baseDir := e.state.WorkDir
+	var isolated []MemberState
+	for name, mem := range e.state.Members {
+		if name != "coordinator" && !mem.Killed && (mem.WorkspaceMode == "share" || mem.WorkspaceMode == "branch") {
+			isolated = append(isolated, *mem)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(isolated) > 0 {
+		chkCtx, cancel := context.WithTimeout(m.baseCtx, 5*time.Second)
+		defer cancel()
+		for i := range isolated {
+			if err := CheckWorkspaceClean(chkCtx, &isolated[i], baseDir); err != nil {
+				return false
+			}
+		}
+	}
+
+	m.mu.Lock()
+	e = m.swarms[swarmID]
+	if e == nil || e.state.Status != SwarmActive || e.coordParked || m.completionBlockedLocked(e) {
 		m.mu.Unlock()
 		return false
 	}
 	e.state.Status = SwarmCompleted
+	clear(e.nativeHist)
 	meta := edgeMetaLocked(e, true)
 	m.persistStateLocked(e)
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 200, 0)
 	m.mu.Unlock()
+	// Remove merged worktrees only after the completed transition is committed,
+	// so a failed re-check never leaves an active member without its workdir.
+	if len(isolated) > 0 {
+		cleanCtx, cancel := context.WithTimeout(m.baseCtx, 5*time.Second)
+		defer cancel()
+		for i := range isolated {
+			_ = CleanupWorkspace(cleanCtx, &isolated[i], baseDir, false)
+		}
+	}
 	m.publishEdge(botID, coordSess, "swarm_updated", swarmID, snap, meta)
 	return true
+}
+
+// AbortBySession cancels and deletes all swarms owned by coordinator sessionID.
+func (m *Manager) AbortBySession(ctx context.Context, sessionID string) {
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	var ids []string
+	m.mu.Lock()
+	for id, e := range m.swarms {
+		if e.state.CoordinatorSessionID == sessionID {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.abortAndDeleteSwarm(ctx, id)
+	}
+}
+
+// AbortByBot cancels and deletes all swarms owned by botID.
+func (m *Manager) AbortByBot(ctx context.Context, botID string) {
+	if strings.TrimSpace(botID) == "" {
+		return
+	}
+	var ids []string
+	m.mu.Lock()
+	for id, e := range m.swarms {
+		if e.state.BotID == botID {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.abortAndDeleteSwarm(ctx, id)
+	}
+}
+
+func (m *Manager) abortAndDeleteSwarm(ctx context.Context, swarmID string) {
+	m.mu.Lock()
+	e := m.swarms[swarmID]
+	if e == nil {
+		m.mu.Unlock()
+		return
+	}
+	baseDir := e.state.WorkDir
+	coordSess := e.state.CoordinatorSessionID
+	var cancels []context.CancelFunc
+	var dones []chan struct{}
+	var isolated []MemberState
+	for name, mem := range e.state.Members {
+		e.killing[name] = true
+		delete(e.pending, name)
+		if fn := e.cancels[name]; fn != nil {
+			cancels = append(cancels, fn)
+		}
+		if dc := e.workerDone[name]; dc != nil {
+			dones = append(dones, dc)
+		}
+		if name != "coordinator" && (mem.WorkspaceMode == "share" || mem.WorkspaceMode == "branch") {
+			isolated = append(isolated, *mem)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, fn := range cancels {
+		fn()
+	}
+	for _, dc := range dones {
+		select {
+		case <-dc:
+		case <-ctx.Done():
+		}
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i := range isolated {
+		_ = CleanupWorkspace(cleanCtx, &isolated[i], baseDir, true)
+	}
+
+	m.mu.Lock()
+	delete(m.swarms, swarmID)
+	if m.bySession[coordSess] == swarmID {
+		delete(m.bySession, coordSess)
+	}
+	m.mu.Unlock()
+	_ = m.store.deleteSwarm(swarmID)
 }
 
 // SetTitle updates a swarm's display title.
@@ -607,12 +834,12 @@ func (m *Manager) SetTitleAs(swarmID, caller, title string) error {
 	return nil
 }
 
-// SetPlan persists plan.json for the Overview tab.
+// SetPlan persists the swarm plan for the Overview tab.
 func (m *Manager) SetPlan(swarmID string, plan Plan) error {
 	return m.SetPlanAs(swarmID, "coordinator", plan)
 }
 
-// SetPlanAs persists plan.json after verifying caller is coordinator or user.
+// SetPlanAs persists the swarm plan after verifying caller is coordinator or user.
 func (m *Manager) SetPlanAs(swarmID, caller string, plan Plan) error {
 	if !isPrivilegedSwarmCaller(caller) {
 		return fmt.Errorf("%w: %s cannot update swarm plan", ErrForbidden, caller)
@@ -625,10 +852,7 @@ func (m *Manager) SetPlanAs(swarmID, caller string, plan Plan) error {
 	}
 	cp := plan
 	e.plan = &cp
-	if err := writeJSONFile(filepath.Join(e.dir, "plan.json"), cp); err != nil {
-		m.mu.Unlock()
-		return err
-	}
+	m.persistStateLocked(e)
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 200, 0)
 	m.mu.Unlock()
@@ -636,7 +860,7 @@ func (m *Manager) SetPlanAs(swarmID, caller string, plan Plan) error {
 	return nil
 }
 
-// AddMemberRequest configures adding a new worker or reviewer to a swarm.
+// AddMemberRequest configures adding one or a sharded group of agents to a swarm.
 type AddMemberRequest struct {
 	Name          string
 	Role          string
@@ -645,99 +869,201 @@ type AddMemberRequest struct {
 	Permission    string
 	WorkspaceMode string
 	Brief         string
+	Fork          string
+	Tasks         []string
+	Count         int
 	Channels      []string
 	AddedBy       string
 }
 
-// AddMember creates a member (provisioning its git worktree if requested),
-// posts the public brief as @<name>, and immediately wakes the worker.
+// AddMember creates a single member, posts its public brief, and wakes it.
 func (m *Manager) AddMember(ctx context.Context, swarmID string, req AddMemberRequest) (MemberView, error) {
-	name := strings.ToLower(strings.TrimSpace(req.Name))
-	if !ValidMemberName(name) {
-		return MemberView{}, fmt.Errorf("invalid member name %q (lowercase [a-z0-9][a-z0-9_-]{0,23}; cannot be coordinator/all/main/here)", req.Name)
+	req.Tasks = nil
+	req.Count = 1
+	views, err := m.AddMembers(ctx, swarmID, req)
+	if err != nil {
+		return MemberView{}, err
 	}
+	return views[0], nil
+}
+
+// AddMembers creates a single member or a sharded group (<name>-1..<name>-k when
+// Tasks or Count > 1 is specified), optionally seeding context from Fork.
+func (m *Manager) AddMembers(ctx context.Context, swarmID string, req AddMemberRequest) ([]MemberView, error) {
+	baseName := strings.ToLower(strings.TrimSpace(req.Name))
+	if !ValidMemberName(baseName) {
+		return nil, fmt.Errorf("invalid member name %q (lowercase [a-z0-9][a-z0-9_-]{0,23}; cannot be coordinator/all/main/here)", req.Name)
+	}
+	type spawnTarget struct {
+		name  string
+		brief string
+	}
+	var targets []spawnTarget
+	baseBrief := strings.TrimSpace(req.Brief)
+	switch {
+	case len(req.Tasks) > 0:
+		if len(req.Tasks) > maxShardedSpawn {
+			return nil, fmt.Errorf("too many tasks in one add call (%d > max %d)", len(req.Tasks), maxShardedSpawn)
+		}
+		for i, sliceTarget := range req.Tasks {
+			cname := fmt.Sprintf("%s-%d", baseName, i+1)
+			if !ValidMemberName(cname) {
+				return nil, fmt.Errorf("invalid sharded member name %q (base name too long)", cname)
+			}
+			cb := strings.TrimSpace(sliceTarget)
+			if baseBrief != "" && cb != "" {
+				cb = baseBrief + "\n\nAssigned slice: " + cb
+			} else if baseBrief != "" {
+				cb = baseBrief
+			}
+			targets = append(targets, spawnTarget{name: cname, brief: cb})
+		}
+	case req.Count > 1:
+		if req.Count > maxShardedSpawn {
+			return nil, fmt.Errorf("n=%d exceeds max %d copies per add call", req.Count, maxShardedSpawn)
+		}
+		for i := range req.Count {
+			cname := fmt.Sprintf("%s-%d", baseName, i+1)
+			if !ValidMemberName(cname) {
+				return nil, fmt.Errorf("invalid numbered member name %q (base name too long)", cname)
+			}
+			targets = append(targets, spawnTarget{name: cname, brief: baseBrief})
+		}
+	default:
+		targets = []spawnTarget{{name: baseName, brief: baseBrief}}
+	}
+
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {
 		role = "worker"
 	}
+	readOnlyRole := IsReadOnlyRole(role)
 	effCfg := m.EffectiveConfig(swarmID)
 	roleDef := effCfg.Coding
-	if role == "reviewer" || role == "review" {
+	if readOnlyRole {
 		roleDef = effCfg.Review
 	}
-	if strings.TrimSpace(req.Driver) == "" && strings.TrimSpace(req.Model) == "" {
-		req.Driver = roleDef.Driver
-		req.Model = roleDef.Model
-	} else if strings.TrimSpace(req.Model) == "" && roleDef.Driver != "" && NormalizeDriver(req.Driver) == roleDef.Driver && roleDef.Model != "" {
-		req.Model = roleDef.Model
+	driverArg := strings.TrimSpace(req.Driver)
+	modelArg := strings.TrimSpace(req.Model)
+	if driverArg == "" && modelArg == "" {
+		driverArg = roleDef.Driver
+		modelArg = roleDef.Model
+	} else if modelArg == "" && roleDef.Driver != "" && NormalizeDriver(driverArg) == roleDef.Driver && roleDef.Model != "" {
+		modelArg = roleDef.Model
 	}
-	if strings.TrimSpace(req.WorkspaceMode) == "" && roleDef.Workspace != "" {
-		req.WorkspaceMode = roleDef.Workspace
-	}
-	if strings.TrimSpace(req.Permission) == "" && roleDef.Permission != "" {
-		req.Permission = roleDef.Permission
-	}
-
-	driver, model := ParseDriverModel(req.Driver, req.Model)
-	if driver != DriverDeepAI {
-		if _, ok := cliSpecs[driver]; !ok {
-			return MemberView{}, fmt.Errorf("unknown driver %q (supported: deepai, claude, agy, codex, opencode, cursor)", driver)
-		}
-	} else if model != "" && m.opts.Host != nil && !m.opts.Host.HasNativeModel(model) {
-		return MemberView{}, fmt.Errorf("unknown native model %q", model)
-	}
-
+	explicitWS := strings.ToLower(strings.TrimSpace(req.WorkspaceMode))
+	wsMode := cmp.Or(explicitWS, strings.ToLower(strings.TrimSpace(roleDef.Workspace)), "inherit")
 	perm := strings.ToLower(strings.TrimSpace(req.Permission))
+	if perm == "" && roleDef.Permission != "" {
+		perm = roleDef.Permission
+	}
 	if perm == "" {
-		if role == "reviewer" || role == "review" {
+		if readOnlyRole {
 			perm = PermReadOnly
 		} else {
 			perm = PermEdit
 		}
 	}
 	if perm != PermReadOnly && perm != PermEdit && perm != PermFull {
-		return MemberView{}, fmt.Errorf("invalid permission %q (expected readonly, edit, or full)", perm)
+		return nil, fmt.Errorf("invalid permission %q (expected readonly, edit, or full)", perm)
 	}
-	wsMode := strings.ToLower(strings.TrimSpace(req.WorkspaceMode))
-	if wsMode == "" {
-		wsMode = "inherit"
+	// Parallel writable copies must not edit the same directory concurrently.
+	if len(targets) > 1 && perm != PermReadOnly && wsMode == "inherit" {
+		if explicitWS == "inherit" {
+			return nil, fmt.Errorf("workspace=inherit is not allowed for %d parallel writable members (use share or branch)", len(targets))
+		}
+		wsMode = "share"
 	}
+
+	driver, model := ParseDriverModel(driverArg, modelArg)
+	if driver != DriverDeepAI {
+		if _, ok := cliSpecs[driver]; !ok {
+			return nil, fmt.Errorf("unknown driver %q (supported: deepai, claude, agy, codex, opencode, cursor)", driver)
+		}
+	} else if model != "" && m.opts.Host != nil && !m.opts.Host.HasNativeModel(model) {
+		return nil, fmt.Errorf("unknown native model %q", model)
+	}
+	if perm == PermReadOnly && !SupportsReadOnlyDriver(driver) {
+		return nil, fmt.Errorf("driver %q does not support readonly permission (use deepai, claude, agy, codex, or opencode)", driver)
+	}
+
 	addedBy := strings.TrimSpace(req.AddedBy)
 	if addedBy == "" {
 		addedBy = "coordinator"
 	}
+	forkFrom := strings.ToLower(strings.TrimSpace(req.Fork))
 
 	m.mu.Lock()
 	e := m.swarms[swarmID]
 	if e == nil {
 		m.mu.Unlock()
-		return MemberView{}, ErrSwarmNotFound
+		return nil, ErrSwarmNotFound
 	}
 	if !isPrivilegedSwarmCaller(addedBy) {
 		callerMem := e.state.Members[addedBy]
 		if callerMem == nil || callerMem.Killed || e.killing[addedBy] {
 			m.mu.Unlock()
-			return MemberView{}, fmt.Errorf("%w: caller %q is not an active member", ErrForbidden, addedBy)
+			return nil, fmt.Errorf("%w: caller %q is not an active member", ErrForbidden, addedBy)
 		}
 		if permissionRank(perm) > permissionRank(callerMem.Permission) {
 			m.mu.Unlock()
-			return MemberView{}, fmt.Errorf("%w: %s (permission=%s) cannot add member with permission=%s", ErrForbidden, addedBy, callerMem.Permission, perm)
+			return nil, fmt.Errorf("%w: %s (permission=%s) cannot add member with permission=%s", ErrForbidden, addedBy, callerMem.Permission, perm)
 		}
 		if callerMem.WorkspaceMode != "" && callerMem.WorkspaceMode != "inherit" && wsMode == "inherit" && perm != PermReadOnly {
 			m.mu.Unlock()
-			return MemberView{}, fmt.Errorf("%w: %s in isolated workspace=%s cannot add writable member with workspace=inherit", ErrForbidden, addedBy, callerMem.WorkspaceMode)
+			return nil, fmt.Errorf("%w: %s in isolated workspace=%s cannot add writable member with workspace=inherit", ErrForbidden, addedBy, callerMem.WorkspaceMode)
 		}
 	}
-	if _, exists := e.state.Members[name]; exists {
-		m.mu.Unlock()
-		return MemberView{}, fmt.Errorf("member %q already exists (killed names cannot be reused)", name)
+	for _, tgt := range targets {
+		if _, exists := e.state.Members[tgt.name]; exists {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("member %q already exists (killed names cannot be reused)", tgt.name)
+		}
+	}
+	if forkFrom != "" && forkFrom != "coordinator" {
+		if e.state.Members[forkFrom] == nil {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("fork source member %q not found", forkFrom)
+		}
 	}
 	baseDir := e.state.WorkDir
+	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	m.mu.Unlock()
 
-	workDir, writeRoot, branch, baseCommit, err := PrepareWorkspace(ctx, baseDir, m.worktreesDir(), swarmID, name, wsMode)
-	if err != nil {
-		return MemberView{}, err
+	if checker, ok := m.opts.Host.(BotDriverChecker); ok {
+		if err := checker.CheckBotDriverAllowed(ctx, botID, driver); err != nil {
+			return nil, err
+		}
+	}
+
+	forkDigest := m.buildForkDigest(swarmID, botID, coordSess, forkFrom)
+
+	type provisioned struct {
+		name       string
+		brief      string
+		workDir    string
+		writeRoot  string
+		branch     string
+		baseCommit string
+	}
+	prov := make([]provisioned, 0, len(targets))
+	cleanupProvisioned := func() {
+		for _, p := range prov {
+			_ = CleanupWorkspace(context.Background(), &MemberState{
+				Name: p.name, WorkspaceMode: wsMode, WorkDir: p.workDir, Branch: p.branch,
+			}, baseDir, true)
+		}
+	}
+	for _, tgt := range targets {
+		wd, wr, br, bc, err := PrepareWorkspace(ctx, baseDir, m.worktreesDir(), swarmID, tgt.name, wsMode)
+		if err != nil {
+			cleanupProvisioned()
+			return nil, err
+		}
+		prov = append(prov, provisioned{
+			name: tgt.name, brief: tgt.brief,
+			workDir: wd, writeRoot: wr, branch: br, baseCommit: bc,
+		})
 	}
 
 	now := time.Now().UTC()
@@ -757,51 +1083,100 @@ func (m *Manager) AddMember(ctx context.Context, swarmID string, req AddMemberRe
 	e = m.swarms[swarmID]
 	if e == nil {
 		m.mu.Unlock()
-		return MemberView{}, ErrSwarmNotFound
+		cleanupProvisioned()
+		return nil, ErrSwarmNotFound
 	}
-	if _, exists := e.state.Members[name]; exists {
-		m.mu.Unlock()
-		return MemberView{}, fmt.Errorf("member %q already exists", name)
+	for _, p := range prov {
+		if _, exists := e.state.Members[p.name]; exists {
+			m.mu.Unlock()
+			cleanupProvisioned()
+			return nil, fmt.Errorf("member %q already exists", p.name)
+		}
 	}
 	if model == "" && driver == DriverDeepAI && m.opts.Host != nil {
 		model = m.opts.Host.DefaultNativeModel()
 	}
-	mem := &MemberState{
-		Name:          name,
-		Role:          role,
-		Driver:        driver,
-		Model:         model,
-		Permission:    perm,
-		WorkspaceMode: wsMode,
-		WorkDir:       workDir,
-		WriteRoot:     writeRoot,
-		Branch:        branch,
-		BaseCommit:    baseCommit,
-		MemberToken:   randomToken(18),
-		AddedBy:       addedBy,
-		Channels:      chans,
-		WakeMode:      WakeMentions,
-		Status:        StatusWaiting,
-		LastReadSeq:   e.state.HeadSeq,
-		UpdatedAt:     now,
+	views := make([]MemberView, 0, len(prov))
+	for _, p := range prov {
+		mem := &MemberState{
+			Name:          p.name,
+			Role:          role,
+			Driver:        driver,
+			Model:         model,
+			Permission:    perm,
+			WorkspaceMode: wsMode,
+			WorkDir:       p.workDir,
+			WriteRoot:     p.writeRoot,
+			Branch:        p.branch,
+			BaseCommit:    p.baseCommit,
+			Brief:         p.brief,
+			ForkedFrom:    forkFrom,
+			MemberToken:   randomToken(18),
+			AddedBy:       addedBy,
+			Channels:      slices.Clone(chans),
+			WakeMode:      WakeMentions,
+			Status:        StatusWaiting,
+			LastReadSeq:   e.state.HeadSeq,
+			UpdatedAt:     now,
+		}
+		e.state.Members[p.name] = mem
+		if forkDigest != "" {
+			e.forkSummary[p.name] = forkDigest
+		}
+		views = append(views, mem.PublicCopy(e.state.HeadSeq))
 	}
-	e.state.Members[name] = mem
 	e.state.Status = SwarmActive
 	if defaultCh != MainChannel && e.state.Channels[defaultCh] == nil {
 		e.state.Channels[defaultCh] = &ChannelInfo{Name: defaultCh, CreatedBy: addedBy, CreatedAt: now}
 	}
 	m.persistStateLocked(e)
-	view := mem.PublicCopy(e.state.HeadSeq)
-	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 200, 0)
 	m.mu.Unlock()
 
 	m.publish(botID, coordSess, "swarm_updated", swarmID, snap)
 
-	if brief := strings.TrimSpace(req.Brief); brief != "" {
-		_, _ = m.PostMessage(swarmID, addedBy, defaultCh, fmt.Sprintf("@%s %s", name, brief))
+	for _, p := range prov {
+		if p.brief != "" {
+			_, _ = m.postMessageTarget(swarmID, addedBy, defaultCh, fmt.Sprintf("@%s %s", p.name, p.brief), p.name)
+		}
 	}
-	return view, nil
+	return views, nil
+}
+
+func (m *Manager) buildForkDigest(swarmID, botID, coordSess, forkFrom string) string {
+	if forkFrom == "" {
+		return ""
+	}
+	const maxForkBytes = 16 * 1024
+	var b strings.Builder
+	fmt.Fprintf(&b, "<forked_context from=%q>\n", forkFrom)
+	if forkFrom == "coordinator" {
+		if hp, ok := m.opts.Host.(CoordinatorHistoryProvider); ok && coordSess != "" {
+			msgs := hp.CoordinatorHistory(botID, coordSess)
+			start := max(len(msgs)-8, 0)
+			for _, msg := range msgs[start:] {
+				txt := strings.TrimSpace(msg.Content)
+				if txt == "" || (msg.Role != models.RoleHuman && msg.Role != models.RoleAI) {
+					continue
+				}
+				fmt.Fprintf(&b, "[%s] %s\n", msg.Role, models.TruncateBytes(txt, 2500))
+			}
+		}
+	} else {
+		entries, _ := m.store.readTranscript(swarmID, forkFrom, 6)
+		for _, ent := range entries {
+			if ent.Kind != "assistant" && ent.Kind != "prompt" {
+				continue
+			}
+			fmt.Fprintf(&b, "[%s] %s\n", ent.Kind, models.TruncateBytes(strings.TrimSpace(ent.Text), 2500))
+		}
+	}
+	b.WriteString("</forked_context>")
+	out := b.String()
+	if len(out) > maxForkBytes {
+		out = models.TruncateBytes(out, maxForkBytes) + "\n</forked_context>"
+	}
+	return out
 }
 
 // SwitchModel changes a waiting/stopped member's model or driver.
@@ -810,7 +1185,8 @@ func (m *Manager) SwitchModel(swarmID, memberName, driver, model string) (Member
 }
 
 // SwitchModelAs changes a waiting/stopped member's model or driver after
-// verifying caller ownership (coordinator, user, the member itself, or its creator).
+// verifying caller ownership. Non-privileged members cannot switch execution
+// drivers across sandbox boundaries.
 func (m *Manager) SwitchModelAs(swarmID, caller, memberName, driver, model string) (MemberView, error) {
 	drv, mod := ParseDriverModel(driver, model)
 	if drv != DriverDeepAI {
@@ -820,6 +1196,7 @@ func (m *Manager) SwitchModelAs(swarmID, caller, memberName, driver, model strin
 	} else if mod != "" && m.opts.Host != nil && !m.opts.Host.HasNativeModel(mod) {
 		return MemberView{}, fmt.Errorf("unknown native model %q", mod)
 	}
+
 	m.mu.Lock()
 	e := m.swarms[swarmID]
 	if e == nil {
@@ -827,6 +1204,36 @@ func (m *Manager) SwitchModelAs(swarmID, caller, memberName, driver, model strin
 		return MemberView{}, ErrSwarmNotFound
 	}
 	mem := e.state.Members[memberName]
+	if mem == nil {
+		m.mu.Unlock()
+		return MemberView{}, ErrMemberNotFound
+	}
+	botID := e.state.BotID
+	curDriver := mem.Driver
+	curPerm := mem.Permission
+	m.mu.Unlock()
+
+	if curPerm == PermReadOnly && !SupportsReadOnlyDriver(drv) {
+		return MemberView{}, fmt.Errorf("driver %q does not support readonly permission", drv)
+	}
+	if !isPrivilegedSwarmCaller(caller) && drv != curDriver {
+		return MemberView{}, fmt.Errorf("%w: %s cannot switch execution driver from %s to %s", ErrForbidden, caller, curDriver, drv)
+	}
+	if drv != curDriver {
+		if checker, ok := m.opts.Host.(BotDriverChecker); ok {
+			if err := checker.CheckBotDriverAllowed(context.Background(), botID, drv); err != nil {
+				return MemberView{}, err
+			}
+		}
+	}
+
+	m.mu.Lock()
+	e = m.swarms[swarmID]
+	if e == nil {
+		m.mu.Unlock()
+		return MemberView{}, ErrSwarmNotFound
+	}
+	mem = e.state.Members[memberName]
 	if mem == nil {
 		m.mu.Unlock()
 		return MemberView{}, ErrMemberNotFound
@@ -850,21 +1257,101 @@ func (m *Manager) SwitchModelAs(swarmID, caller, memberName, driver, model strin
 		m.mu.Unlock()
 		return MemberView{}, fmt.Errorf("member %q is currently working; wait for it to stop first", memberName)
 	}
-	if drv != mem.Driver {
+	driverChanged := drv != mem.Driver
+	if driverChanged {
 		mem.ExternalSessionID = ""
 		mem.Driver = drv
+		mem.BriefSent = false
+		delete(e.nativeHist, memberName)
+	}
+	if mod == "" && drv == DriverDeepAI && m.opts.Host != nil {
+		mod = m.opts.Host.DefaultNativeModel()
 	}
 	mem.Model = mod
 	mem.LastError = ""
 	mem.ErrorKind = ""
+	if mem.Status == StatusError {
+		mem.Status = StatusWaiting
+	}
 	mem.UpdatedAt = time.Now().UTC()
 	m.persistStateLocked(e)
+	if driverChanged {
+		_ = m.store.saveMemberHistory(swarmID, memberName, nil)
+	}
 	view := mem.PublicCopy(e.state.HeadSeq)
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 200, 0)
 	m.mu.Unlock()
 	m.publish(botID, coordSess, "swarm_updated", swarmID, snap)
 	return view, nil
+}
+
+// ResumeMemberAs resets turn budget pause for a specific member or "all" (coordinator/user only),
+// and optionally posts a wakeup message to resume multi-round iteration.
+func (m *Manager) ResumeMemberAs(swarmID, caller, target, brief string) (string, error) {
+	if !isPrivilegedSwarmCaller(caller) {
+		return "", fmt.Errorf("%w: %s cannot reset turn budgets", ErrForbidden, caller)
+	}
+	target = strings.ToLower(strings.TrimSpace(target))
+	m.mu.Lock()
+	e := m.swarms[swarmID]
+	if e == nil {
+		m.mu.Unlock()
+		return "", ErrSwarmNotFound
+	}
+	now := time.Now().UTC()
+	var resumed []string
+	if target == "" || target == "all" {
+		e.totalTurns = 0
+		clear(e.memberTurns)
+		for name, mem := range e.state.Members {
+			if name == "coordinator" || mem.Killed {
+				continue
+			}
+			if mem.ErrorKind == "budget" {
+				mem.Status = StatusWaiting
+				mem.ErrorKind = ""
+				mem.LastError = ""
+				mem.UpdatedAt = now
+			}
+			resumed = append(resumed, name)
+		}
+	} else {
+		mem := e.state.Members[target]
+		if mem == nil {
+			m.mu.Unlock()
+			return "", ErrMemberNotFound
+		}
+		if mem.Killed {
+			m.mu.Unlock()
+			return "", fmt.Errorf("member %q is killed", target)
+		}
+		e.totalTurns = max(e.totalTurns-e.memberTurns[target], 0)
+		delete(e.memberTurns, target)
+		if mem.ErrorKind == "budget" {
+			mem.Status = StatusWaiting
+			mem.ErrorKind = ""
+			mem.LastError = ""
+			mem.UpdatedAt = now
+		}
+		resumed = append(resumed, target)
+	}
+	slices.Sort(resumed)
+	e.state.Status = SwarmActive
+	m.persistStateLocked(e)
+	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
+	snap := m.snapshotLocked(e, 200, 0)
+	m.mu.Unlock()
+	m.publish(botID, coordSess, "swarm_updated", swarmID, snap)
+
+	if msg := strings.TrimSpace(brief); msg != "" {
+		mention := "@all"
+		if target != "" && target != "all" {
+			mention = "@" + target
+		}
+		_, _ = m.PostMessage(swarmID, "coordinator", MainChannel, mention+" "+msg)
+	}
+	return fmt.Sprintf("reset turn budget for: %s", strings.Join(resumed, ", ")), nil
 }
 
 // KillMember terminates a member (enforcing ownership) and cleans up its isolated worktree.
@@ -911,7 +1398,6 @@ func (m *Manager) KillMember(ctx context.Context, swarmID, caller, target string
 		m.mu.Unlock()
 	}
 
-	// When not forcing, verify clean workspace before cancelling an active turn.
 	if !force {
 		if err := CheckWorkspaceClean(ctx, &memCopy, baseDir); err != nil {
 			abortKill()
@@ -947,6 +1433,8 @@ func (m *Manager) KillMember(ctx context.Context, swarmID, caller, target string
 	}
 	delete(e.cancels, target)
 	delete(e.pending, target)
+	delete(e.nativeHist, target)
+	delete(e.forkSummary, target)
 	if cur := e.state.Members[target]; cur != nil {
 		cur.Killed = true
 		cur.Status = StatusKilled
@@ -956,6 +1444,7 @@ func (m *Manager) KillMember(ctx context.Context, swarmID, caller, target string
 		cur.UpdatedAt = time.Now().UTC()
 	}
 	m.persistStateLocked(e)
+	_ = m.store.saveMemberHistory(swarmID, target, nil)
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 200, 0)
 	m.mu.Unlock()
@@ -997,6 +1486,13 @@ func (m *Manager) ChannelOp(swarmID, caller, op, channel, topic string, members 
 		m.mu.Unlock()
 		return "", ErrSwarmNotFound
 	}
+	if !isPrivilegedSwarmCaller(caller) {
+		cm := e.state.Members[caller]
+		if cm == nil || cm.Killed || e.killing[caller] {
+			m.mu.Unlock()
+			return "", fmt.Errorf("%w: caller %q is not an active member", ErrForbidden, caller)
+		}
+	}
 	if e.state.Channels == nil {
 		e.state.Channels = map[string]*ChannelInfo{MainChannel: {Name: MainChannel, Topic: "shared board", CreatedAt: e.state.CreatedAt}}
 	}
@@ -1025,18 +1521,32 @@ func (m *Manager) ChannelOp(swarmID, caller, op, channel, topic string, members 
 		}
 		e.state.Channels[ch] = &ChannelInfo{Name: ch, Topic: strings.TrimSpace(topic), CreatedBy: caller, CreatedAt: time.Now().UTC()}
 	case "archive":
-		if ch == MainChannel || e.state.Channels[ch] == nil {
+		ci := e.state.Channels[ch]
+		if ch == MainChannel || ci == nil {
 			m.mu.Unlock()
 			return "", fmt.Errorf("cannot archive channel #%s", ch)
 		}
-		e.state.Channels[ch].Archived = true
+		if !isPrivilegedSwarmCaller(caller) && ci.CreatedBy != caller {
+			m.mu.Unlock()
+			return "", fmt.Errorf("%w: %s cannot archive channel #%s", ErrForbidden, caller, ch)
+		}
+		ci.Archived = true
 	case "subscribe", "unsubscribe":
-		if ch == MainChannel || e.state.Channels[ch] == nil {
+		ci := e.state.Channels[ch]
+		if ch == MainChannel || ci == nil {
 			m.mu.Unlock()
 			return "", fmt.Errorf("unknown channel #%s", ch)
 		}
-		for _, raw := range members {
+		targets := members
+		if len(targets) == 0 && !isPrivilegedSwarmCaller(caller) {
+			targets = []string{caller}
+		}
+		for _, raw := range targets {
 			name := strings.ToLower(strings.TrimSpace(raw))
+			if !isPrivilegedSwarmCaller(caller) && name != caller && ci.CreatedBy != caller {
+				m.mu.Unlock()
+				return "", fmt.Errorf("%w: %s cannot modify channel subscriptions of %s", ErrForbidden, caller, name)
+			}
 			mem := e.state.Members[name]
 			if mem == nil {
 				continue
@@ -1068,7 +1578,9 @@ func (m *Manager) ChannelOp(swarmID, caller, op, channel, topic string, members 
 		Control: ctrl,
 	}
 	e.messages = append(e.messages, msg)
-	_ = appendJSONLine(filepath.Join(e.dir, "board.jsonl"), msg)
+	if err := m.store.appendMessage(swarmID, msg); err != nil {
+		m.log.Warn("swarm: persist channel control message failed", "swarm", swarmID, "err", err)
+	}
 	m.persistStateLocked(e)
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 200, 0)
@@ -1078,10 +1590,14 @@ func (m *Manager) ChannelOp(swarmID, caller, op, channel, topic string, members 
 	return fmt.Sprintf("channel %s #%s ok", op, ch), nil
 }
 
-// PostMessage appends a post to board.jsonl, updates stats, broadcasts SSE,
+// PostMessage appends a post to swarms.db, updates stats, broadcasts SSE,
 // and triggers WakeRouter for matching members (outside locks).
 func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMessage, error) {
-	text = strings.TrimSpace(text)
+	return m.postMessageTarget(swarmID, agentName, channel, text, "")
+}
+
+func (m *Manager) postMessageTarget(swarmID, agentName, channel, text, exclusiveTarget string) (BoardMessage, error) {
+	text = capBoardText(strings.TrimSpace(text))
 	if text == "" {
 		return BoardMessage{}, errors.New("message text is required")
 	}
@@ -1103,8 +1619,15 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 			return BoardMessage{}, fmt.Errorf("channel #%s is archived", ch)
 		}
 	}
-	memberNames := slices.Sorted(maps.Keys(e.state.Members))
-	direct, all, chanMentions := MentionsOf(text, memberNames)
+	var direct []string
+	var all bool
+	var chanMentions []string
+	if exclusiveTarget != "" {
+		direct = []string{exclusiveTarget}
+	} else {
+		memberNames := slices.Sorted(maps.Keys(e.state.Members))
+		direct, all, chanMentions = MentionsOf(text, memberNames)
+	}
 	now := time.Now().UTC()
 	e.state.HeadSeq++
 	msg := BoardMessage{
@@ -1117,8 +1640,12 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 		All:      all,
 		Channels: chanMentions,
 	}
+	if err := m.store.appendMessage(swarmID, msg); err != nil {
+		e.state.HeadSeq--
+		m.mu.Unlock()
+		return BoardMessage{}, fmt.Errorf("persist board message: %w", err)
+	}
 	e.messages = append(e.messages, msg)
-	_ = appendJSONLine(filepath.Join(e.dir, "board.jsonl"), msg)
 	if mem := e.state.Members[agentName]; mem != nil {
 		mem.Posts++
 		mem.LastPostSeq = msg.Seq
@@ -1128,20 +1655,12 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 		}
 		mem.UpdatedAt = now
 	}
-	var completedEdge bool
-	if agentName == "coordinator" && strings.HasPrefix(strings.ToLower(text), "[done]") {
-		if !m.hasWorkingMemberLocked(e) {
-			completedEdge = e.state.Status != SwarmCompleted
-			e.state.Status = SwarmCompleted
-		}
-	}
 	if agentName == "user" {
 		e.totalTurns = 0
 		clear(e.memberTurns)
 	}
 	e.idleSince = time.Time{}
 	e.lastStall = ""
-	m.persistStateLocked(e)
 
 	botID, coordSess, disableFindings := e.state.BotID, e.state.CoordinatorSessionID, e.state.DisableFindings
 	type workerStart struct {
@@ -1151,7 +1670,6 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 	var wakeWorkers []workerStart
 	var budgetAlerts []Alert
 	var wakeCoord bool
-	var stateChanged bool
 	for name, mem := range e.state.Members {
 		if mem.Killed || e.killing[name] || name == agentName {
 			continue
@@ -1174,9 +1692,9 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 				mem.ErrorKind = "budget"
 				mem.LastError = reason
 				mem.UpdatedAt = now
-				stateChanged = true
 				budgetAlerts = append(budgetAlerts, Alert{
 					ID:        fmt.Sprintf("budget-%s-%d", name, msg.Seq),
+					SwarmID:   swarmID,
 					Kind:      "budget",
 					Member:    name,
 					Text:      reason,
@@ -1199,13 +1717,20 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 			mem.ErrorKind = ""
 			mem.UpdatedAt = now
 			wakeWorkers = append(wakeWorkers, workerStart{name: name, doneCh: doneCh})
-			stateChanged = true
 		}
 	}
-	meta := edgeMetaLocked(e, completedEdge)
-	if stateChanged || meta.hasReviewerPost {
-		m.persistStateLocked(e)
+
+	var completedEdge bool
+	if len(wakeWorkers) > 0 && isPrivilegedSwarmCaller(agentName) && e.state.Status == SwarmCompleted {
+		e.state.Status = SwarmActive
+	} else if agentName == "coordinator" && strings.HasPrefix(strings.ToLower(text), "[done]") && len(wakeWorkers) == 0 && !m.completionBlockedLocked(e) && !m.hasIsolatedMembersLocked(e) {
+		completedEdge = e.state.Status != SwarmCompleted
+		e.state.Status = SwarmCompleted
+		clear(e.nativeHist)
 	}
+
+	meta := edgeMetaLocked(e, completedEdge)
+	m.persistStateLocked(e)
 	snap := m.snapshotLocked(e, 200, 0)
 	m.mu.Unlock()
 
@@ -1222,7 +1747,7 @@ func (m *Manager) PostMessage(swarmID, agentName, channel, text string) (BoardMe
 		m.wg.Go(func() { m.runWorkerLoop(swarmID, ws.name, ws.doneCh) })
 	}
 	if wakeCoord && m.opts.Host != nil {
-		prompt := fmt.Sprintf("<swarm_wakeup swarm_id=%q>\nNew post #%d [%s] from %s:\n%s\n\nUse read_board/swarm tools to review, integrate worktrees if ready, or dispatch next steps.\n</swarm_wakeup>", swarmID, msg.Seq, ch, msg.Agent, msg.Text)
+		prompt := fmt.Sprintf("<swarm_wakeup swarm_id=%q>\nNew post #%d [%s] from %s:\n%s\n\nUse read_board/swarm tools to review consensus, drive another round if issues remain, or merge worktrees and call swarm{action:\"finish\"} when verified.\n</swarm_wakeup>", swarmID, msg.Seq, ch, msg.Agent, msg.Text)
 		wakeCtx := findings.WithDisableFindings(m.baseCtx, disableFindings)
 		go func() {
 			if err := m.opts.Host.WakeCoordinator(wakeCtx, botID, coordSess, prompt); err != nil {
@@ -1242,7 +1767,31 @@ func (m *Manager) hasWorkingMemberLocked(e *swarmEntry) bool {
 	return false
 }
 
-// ReadBoard reads visible posts after since and updates the caller's read cursor.
+// completionBlockedLocked is the shared automatic-completion gate: no member
+// is running, queued for another turn, or parked in an unhandled error.
+func (m *Manager) completionBlockedLocked(e *swarmEntry) bool {
+	if m.hasWorkingMemberLocked(e) {
+		return true
+	}
+	for name, mem := range e.state.Members {
+		if name != "coordinator" && !mem.Killed && (mem.Status == StatusError || e.pending[name]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) hasIsolatedMembersLocked(e *swarmEntry) bool {
+	for name, mem := range e.state.Members {
+		if name != "coordinator" && !mem.Killed && (mem.WorkspaceMode == "share" || mem.WorkspaceMode == "branch") {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadBoard reads visible posts after since and updates the caller's read cursor
+// (unless reader is "" for non-mutating external HTTP observation).
 func (m *Manager) ReadBoard(swarmID, reader string, since int64, limit int, channel string) ([]BoardMessage, int64, string, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 100
@@ -1253,7 +1802,10 @@ func (m *Manager) ReadBoard(swarmID, reader string, since int64, limit int, chan
 	if e == nil {
 		return nil, 0, "", ErrSwarmNotFound
 	}
-	mem := e.state.Members[reader]
+	var mem *MemberState
+	if reader != "" {
+		mem = e.state.Members[reader]
+	}
 	var out []BoardMessage
 	filterCh := strings.TrimSpace(strings.ToLower(channel))
 	for _, msg := range e.messages {
@@ -1263,7 +1815,7 @@ func (m *Manager) ReadBoard(swarmID, reader string, since int64, limit int, chan
 		if filterCh != "" && filterCh != AllChannels && ChannelOf(msg.Channel) != filterCh {
 			continue
 		}
-		if mem != nil && filterCh != AllChannels && !MemberSees(mem.Role, mem.Channels, msg.Channel) {
+		if mem != nil && !MemberSees(mem.Role, mem.Channels, msg.Channel) {
 			continue
 		}
 		out = append(out, msg)
@@ -1333,6 +1885,30 @@ func (m *Manager) CheckWait(swarmID, memberName string, since int64, mentionsOnl
 	return nil, true, nil
 }
 
+func formatInitialWorkerBanner(mem MemberState, forkCtx string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are swarm member %q (role=%s, permission=%s, work_dir=%s, branch=%s).\n",
+		mem.Name, mem.Role, mem.Permission, mem.WorkDir, mem.Branch)
+	if mem.Brief != "" {
+		fmt.Fprintf(&b, "Your assigned brief: %s\n", mem.Brief)
+	}
+	if IsReadOnlyRole(mem.Role) || mem.Permission == PermReadOnly {
+		b.WriteString("Collaboration protocol (reviewer/critic/specialist): inspect actual code/commits and peer proposals critically. Bounce concrete file:line defects or counter-arguments directly back to @<author> across rounds via post_message; endorse @coordinator [verified] only when all blocking/medium issues are resolved.\n")
+	} else {
+		if mem.Branch != "" {
+			b.WriteString("Workspace protocol: commit verified edits on your isolated git branch (git add && git commit) before requesting review so peers and @coordinator can inspect and merge your commits.\n")
+		}
+		b.WriteString("Collaboration protocol (author/worker): check the Active swarm roster below. When a reviewer/critic/verifier peer is on the roster, hand off to @<reviewer> via post_message and iterate through fix rounds until verified before reporting @coordinator [done]. Call swarm_wait when finished with your step.\n")
+	}
+	if forkCtx != "" {
+		b.WriteByte('\n')
+		b.WriteString(forkCtx)
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
+	return b.String()
+}
+
 func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}) {
 	defer func() {
 		m.mu.Lock()
@@ -1384,13 +1960,14 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 			m.publish(botID, coordSess, "swarm_updated", swarmID, snap)
 			m.publish(botID, coordSess, "swarm_alert", swarmID, Alert{
 				ID:        fmt.Sprintf("budget-%s-%d", memberName, nowBudget.Unix()),
+				SwarmID:   swarmID,
 				Kind:      "budget",
 				Member:    memberName,
 				Text:      reason,
 				Timestamp: nowBudget,
 			})
 			if m.opts.Host != nil {
-				prompt := fmt.Sprintf("<swarm_budget swarm_id=%q member=%q>%s. Review board progress and either finish or ask the user to continue.</swarm_budget>", swarmID, memberName, reason)
+				prompt := fmt.Sprintf("<swarm_budget swarm_id=%q member=%q>%s. Call swarm{action:\"resume\", name:%q} to grant more turns if iteration is progressing, or finish/ask the user.</swarm_budget>", swarmID, memberName, reason, memberName)
 				wakeCtx := findings.WithDisableFindings(m.baseCtx, disableFindings)
 				go func() {
 					_ = m.opts.Host.WakeCoordinator(wakeCtx, botID, coordSess, prompt)
@@ -1431,13 +2008,21 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 				unread = append(unread, msg)
 			}
 		}
-		if len(allMsgs) > 0 {
-			mem.LastReadSeq = allMsgs[len(allMsgs)-1].Seq
+		batchMaxSeq := mem.LastReadSeq
+		if len(allMsgs) > 0 && allMsgs[len(allMsgs)-1].Seq > batchMaxSeq {
+			batchMaxSeq = allMsgs[len(allMsgs)-1].Seq
 		}
 		m.persistStateLocked(e)
-		swarmDir := e.dir
 		hist := slices.Clone(e.nativeHist[memberName])
+		forkCtx := e.forkSummary[memberName]
 		m.mu.Unlock()
+
+		// Lazy-load persisted native history from swarms.db on first turn after restart/reopen.
+		if memSnap.Driver == DriverDeepAI && len(hist) == 0 {
+			if dbHist, herr := m.store.loadMemberHistory(swarmID, memberName); herr == nil && len(dbHist) > 0 {
+				hist = dbHist
+			}
+		}
 
 		var runErr error
 		var replyText string
@@ -1450,10 +2035,10 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 				runErr = errors.New("native deepai host unavailable")
 			} else {
 				inbox := formatBoardSliceForPrompt(unread, allMsgs, peers, &memSnap)
-				if !memSnap.BriefSent {
-					inbox = fmt.Sprintf("You are swarm member %q (role=%s, permission=%s, work_dir=%s, branch=%s).\nUse post_message to report back (e.g. @verifier or @coordinator [done] ...). Call swarm_wait when finished with this step.\n\n%s", memSnap.Name, memSnap.Role, memSnap.Permission, memSnap.WorkDir, memSnap.Branch, inbox)
+				if !memSnap.BriefSent || len(hist) == 0 {
+					inbox = formatInitialWorkerBanner(memSnap, forkCtx) + inbox
 				}
-				_ = appendJSONLine(filepath.Join(swarmDir, "transcripts", memberName+".jsonl"), TranscriptEntry{
+				_ = m.store.appendTranscript(swarmID, memberName, TranscriptEntry{
 					Time: time.Now().UTC(), Kind: "prompt", Title: "turn", Text: inbox, Driver: DriverDeepAI, Model: memSnap.Model,
 				})
 				nextHist = append(hist, models.Message{
@@ -1484,22 +2069,22 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 				runErr = err
 			}
 		} else {
-			replyText, newExtSID, runErr = m.executeCLITurn(ctx, swarmDir, &memSnap, unread, allMsgs, peers, baseDir)
+			replyText, newExtSID, runErr = m.executeCLITurn(ctx, swarmID, &memSnap, forkCtx, unread, allMsgs, peers, baseDir)
 		}
 		cancel()
 
-		transcriptPath := filepath.Join(swarmDir, "transcripts", memberName+".jsonl")
 		if runErr != nil {
-			_ = appendJSONLine(transcriptPath, TranscriptEntry{
+			_ = m.store.appendTranscript(swarmID, memberName, TranscriptEntry{
 				Time: time.Now().UTC(), Kind: "error", Title: "turn error", Text: runErr.Error(), Driver: memSnap.Driver, Model: memSnap.Model,
 			})
 		} else if strings.TrimSpace(replyText) != "" {
-			_ = appendJSONLine(transcriptPath, TranscriptEntry{
+			_ = m.store.appendTranscript(swarmID, memberName, TranscriptEntry{
 				Time: time.Now().UTC(), Kind: "assistant", Title: "output", Text: replyText, Driver: memSnap.Driver, Model: memSnap.Model,
 			})
 		}
 
-		// Record turn completion & decide whether to immediately loop on pendingWake.
+		// Commit turn progress & check whether outbox auto-relay is needed BEFORE
+		// clearing workerBusy so no concurrent second turn can race the auto-relay post.
 		m.mu.Lock()
 		e = m.swarms[swarmID]
 		if e == nil {
@@ -1509,9 +2094,9 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 		delete(e.cancels, memberName)
 		mem = e.state.Members[memberName]
 		isDead := mem == nil || mem.Killed || e.killing[memberName]
-		curPosts := 0
+		needRelay := false
+		var persistHist []models.Message
 		if mem != nil {
-			mem.BriefSent = true
 			if steps > 0 {
 				mem.Steps += steps
 			} else {
@@ -1520,17 +2105,60 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 			if !isDead && newExtSID != "" && mem.Driver == memSnap.Driver {
 				mem.ExternalSessionID = newExtSID
 			}
-			if !isDead && len(nextHist) > 0 {
-				e.nativeHist[memberName] = nextHist
+			if !isDead && runErr == nil {
+				mem.BriefSent = true
+				delete(e.forkSummary, memberName)
+				if batchMaxSeq > mem.LastReadSeq {
+					mem.LastReadSeq = batchMaxSeq
+				}
+				if len(nextHist) > 0 && mem.Driver == DriverDeepAI {
+					e.nativeHist[memberName] = nextHist
+					persistHist = nextHist
+				}
+				needRelay = mem.Posts == prePosts && strings.TrimSpace(replyText) != ""
 			}
-			curPosts = mem.Posts
+		}
+		m.mu.Unlock()
+
+		if len(persistHist) > 0 {
+			_ = m.store.saveMemberHistory(swarmID, memberName, persistHist)
+		}
+
+		// Outbox auto-relay executes while workerBusy[memberName] is still true.
+		if needRelay {
+			defaultCh := MainChannel
+			if len(memSnap.Channels) > 0 {
+				defaultCh = memSnap.Channels[0]
+			}
+			_, _ = m.PostMessage(swarmID, memberName, defaultCh, replyText)
+		}
+
+		// Finalize turn status & check pending wakeups accumulated during turn/relay.
+		m.mu.Lock()
+		e = m.swarms[swarmID]
+		if e == nil {
+			m.mu.Unlock()
+			return
+		}
+		mem = e.state.Members[memberName]
+		isDead = mem == nil || mem.Killed || e.killing[memberName]
+		shouldLoop := !isDead && e.pending[memberName] && runErr == nil
+		errKind := ""
+		if mem != nil && !isDead {
 			mem.Activity = ""
-			mem.TurnStartedAt = time.Time{}
-			if runErr != nil && !errors.Is(runErr, context.Canceled) && !isDead {
+			if !shouldLoop {
+				mem.TurnStartedAt = time.Time{}
+			}
+			if runErr != nil && !errors.Is(runErr, context.Canceled) {
 				mem.LastError = runErr.Error()
 				mem.ErrorKind = classifyErrorKind(runErr.Error())
 				mem.Status = StatusError
-			} else if !isDead {
+				errKind = mem.ErrorKind
+			} else if shouldLoop {
+				mem.LastError = ""
+				mem.ErrorKind = ""
+				mem.Status = StatusWorking
+			} else {
 				mem.LastError = ""
 				mem.ErrorKind = ""
 				mem.Status = StatusWaiting
@@ -1538,14 +2166,9 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 			mem.UpdatedAt = time.Now().UTC()
 			m.persistStateLocked(e)
 		}
-		shouldLoop := !isDead && e.pending[memberName] && runErr == nil
 		if !shouldLoop && e.workerDone[memberName] == doneCh {
 			delete(e.workerBusy, memberName)
 			delete(e.workerDone, memberName)
-		}
-		errKind := ""
-		if mem != nil {
-			errKind = mem.ErrorKind
 		}
 		disableFindings = e.state.DisableFindings
 		wakeCoordOnErr := !isDead && runErr != nil && !errors.Is(runErr, context.Canceled) && (!m.hasWorkingMemberLocked(e) || errKind == "auth" || errKind == "quota")
@@ -1554,19 +2177,10 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 
 		m.publish(botID, coordSess, "swarm_updated", swarmID, snap)
 
-		// Outbox auto-relay for CLI workers (or native workers that forgot post_message):
-		// if the member didn't post during its turn, relay its final text to the board.
-		if !isDead && runErr == nil && curPosts == prePosts && strings.TrimSpace(replyText) != "" {
-			defaultCh := MainChannel
-			if len(memSnap.Channels) > 0 {
-				defaultCh = memSnap.Channels[0]
-			}
-			_, _ = m.PostMessage(swarmID, memberName, defaultCh, replyText)
-		}
-
 		if !isDead && runErr != nil && !errors.Is(runErr, context.Canceled) {
 			alert := Alert{
 				ID:        fmt.Sprintf("err-%s-%d", memberName, time.Now().Unix()),
+				SwarmID:   swarmID,
 				Kind:      errKind,
 				Member:    memberName,
 				Text:      fmt.Sprintf("%s (%s) failed: %s", memberName, memSnap.Driver, runErr.Error()),
@@ -1577,7 +2191,7 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 			}
 			m.publish(botID, coordSess, "swarm_alert", swarmID, alert)
 			if wakeCoordOnErr && m.opts.Host != nil {
-				prompt := fmt.Sprintf("<swarm_error swarm_id=%q member=%q driver=%q kind=%q>\n%s\nDo NOT retry the same driver on auth errors; switch to another working driver or finish with available results.\n</swarm_error>", swarmID, memberName, memSnap.Driver, alert.Kind, runErr.Error())
+				prompt := fmt.Sprintf("<swarm_error swarm_id=%q member=%q driver=%q kind=%q>\n%s\nDo NOT retry the same driver on auth errors; switch to another working driver via swarm{action:\"model\"} and post @%s to continue.\n</swarm_error>", swarmID, memberName, memSnap.Driver, alert.Kind, runErr.Error(), memberName)
 				wakeCtx := findings.WithDisableFindings(m.baseCtx, disableFindings)
 				go func() {
 					if err := m.opts.Host.WakeCoordinator(wakeCtx, botID, coordSess, prompt); err != nil {
@@ -1593,7 +2207,7 @@ func (m *Manager) runWorkerLoop(swarmID, memberName string, doneCh chan struct{}
 	}
 }
 
-func (m *Manager) executeCLITurn(ctx context.Context, swarmDir string, mem *MemberState, unread, allMsgs []BoardMessage, peers map[string]*MemberState, _ string) (string, string, error) {
+func (m *Manager) executeCLITurn(ctx context.Context, swarmID string, mem *MemberState, forkCtx string, unread, allMsgs []BoardMessage, peers map[string]*MemberState, _ string) (string, string, error) {
 	spec, ok := cliSpecs[mem.Driver]
 	if !ok {
 		return "", "", fmt.Errorf("unsupported CLI driver %q", mem.Driver)
@@ -1601,23 +2215,44 @@ func (m *Manager) executeCLITurn(ctx context.Context, swarmDir string, mem *Memb
 	var promptBuf strings.Builder
 	if !mem.BriefSent || mem.ExternalSessionID == "" {
 		fmt.Fprintf(&promptBuf, "<swarm_worker name=%q role=%q permission=%q work_dir=%q branch=%q>\n", mem.Name, mem.Role, mem.Permission, mem.WorkDir, mem.Branch)
-		promptBuf.WriteString("You are participating in a multi-agent coding swarm sharing a message board.\n")
-		promptBuf.WriteString("Address peers directly with @<name> (or @coordinator [done] when your deliverable is complete).\n")
-		if mem.Permission == PermReadOnly {
-			promptBuf.WriteString("You are READ-ONLY: review, test-inspect, and reply with findings without editing files.\n")
+		promptBuf.WriteString("You are participating in a multi-agent coding/review swarm sharing a message board.\n")
+		if mem.Brief != "" {
+			fmt.Fprintf(&promptBuf, "Assigned brief: %s\n", mem.Brief)
+		}
+		if mem.Permission == PermReadOnly || IsReadOnlyRole(mem.Role) {
+			promptBuf.WriteString("You are READ-ONLY: critically review code/commits and proposals without editing files. Bounce concrete file:line defects back to @<author> across rounds; post @coordinator [verified] only once all issues are resolved.\n")
+		} else {
+			if mem.Branch != "" {
+				promptBuf.WriteString("Commit verified changes on your isolated branch (git add && git commit) before requesting review.\n")
+			}
+			promptBuf.WriteString("Check the Active swarm roster below: hand off to @<reviewer> for multi-round review/fixes before reporting @coordinator [done].\n")
 		}
 		if m.opts.ServerURL != "" && mem.Permission != PermReadOnly {
 			promptBuf.WriteString("Optionally read/post mid-turn via: deepai-deck board read --since 0 | deepai-deck board post \"@peer ...\"\n")
 		}
 		promptBuf.WriteString("</swarm_worker>\n\n")
+		if forkCtx != "" {
+			promptBuf.WriteString(forkCtx)
+			promptBuf.WriteString("\n\n")
+		}
 	}
 	promptBuf.WriteString(formatBoardSliceForPrompt(unread, allMsgs, peers, mem))
 	prompt := promptBuf.String()
 
-	transcriptPath := filepath.Join(swarmDir, "transcripts", mem.Name+".jsonl")
-	_ = appendJSONLine(transcriptPath, TranscriptEntry{
+	_ = m.store.appendTranscript(swarmID, mem.Name, TranscriptEntry{
 		Time: time.Now().UTC(), Kind: "prompt", Title: "cli inbox", Text: prompt, Driver: mem.Driver, Model: mem.Model,
 	})
+
+	var extraDirs []string
+	for _, pm := range peers {
+		if pm == nil || pm.Killed || pm.WorkDir == "" || pm.WorkDir == mem.WorkDir {
+			continue
+		}
+		if !slices.Contains(extraDirs, pm.WorkDir) {
+			extraDirs = append(extraDirs, pm.WorkDir)
+		}
+	}
+	slices.Sort(extraDirs)
 
 	req := cliExecReq{
 		prompt:     prompt,
@@ -1625,18 +2260,21 @@ func (m *Manager) executeCLITurn(ctx context.Context, swarmDir string, mem *Memb
 		permission: mem.Permission,
 		sessionID:  mem.ExternalSessionID,
 		model:      mem.Model,
+		extraDirs:  extraDirs,
 	}
 	if !spec.supportsResume {
 		req.sessionID = ""
 	}
 	args := spec.build(req)
 	extraEnv := []string{
-		"DEEPAI_SWARM_ID=" + filepath.Base(swarmDir),
+		"DEEPAI_SWARM_ID=" + swarmID,
 		"DEEPAI_SWARM_MEMBER=" + mem.Name,
-		"DEEPAI_SWARM_TOKEN=" + mem.MemberToken,
 	}
-	if m.opts.ServerURL != "" {
-		extraEnv = append(extraEnv, "DEEPAI_SWARM_URL="+m.opts.ServerURL)
+	if mem.Permission != PermReadOnly {
+		extraEnv = append(extraEnv, "DEEPAI_SWARM_TOKEN="+mem.MemberToken)
+		if m.opts.ServerURL != "" {
+			extraEnv = append(extraEnv, "DEEPAI_SWARM_URL="+m.opts.ServerURL)
+		}
 	}
 	resolvedBin, resolvedArgs, resolvedEnv := resolveCLICommand(spec.binary, args, mem.Permission, extraEnv)
 	if _, err := lookPathIn(resolvedBin, envValue(resolvedEnv, "PATH")); err != nil {
@@ -1645,7 +2283,7 @@ func (m *Manager) executeCLITurn(ctx context.Context, swarmDir string, mem *Memb
 
 	stdout, stderr, exitCode, runErr := runCLISubprocess(ctx, resolvedBin, resolvedArgs, mem.WorkDir, resolvedEnv, func(line string) {
 		if act := summarizeCLIActivity(line); act != "" {
-			m.setMemberActivity(filepath.Base(swarmDir), mem.Name, act)
+			m.setMemberActivity(swarmID, mem.Name, act)
 		}
 	})
 	if runErr != nil {
@@ -1713,12 +2351,11 @@ func (m *Manager) SetCoordinatorState(swarmID, status, activity string) {
 	if statusChanged {
 		m.persistStateLocked(e)
 	}
-	swarmDir := e.dir
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 100, 0)
 	m.mu.Unlock()
 	if actChanged && strings.HasPrefix(activity, "Running ") {
-		_ = appendJSONLine(filepath.Join(swarmDir, "transcripts", "coordinator.jsonl"), TranscriptEntry{
+		_ = m.store.appendTranscript(swarmID, "coordinator", TranscriptEntry{
 			Time: now, Kind: "step", Title: "tool", Text: activity, Driver: DriverDeepAI,
 		})
 	}
@@ -1740,12 +2377,12 @@ func (m *Manager) setMemberActivity(swarmID, memberName, activity string) {
 	now := time.Now().UTC()
 	mem.Activity = activity
 	mem.UpdatedAt = now
-	swarmDir, driver, model := e.dir, mem.Driver, mem.Model
+	driver, model := mem.Driver, mem.Model
 	botID, coordSess := e.state.BotID, e.state.CoordinatorSessionID
 	snap := m.snapshotLocked(e, 100, 0)
 	m.mu.Unlock()
 	if activity != "" {
-		_ = appendJSONLine(filepath.Join(swarmDir, "transcripts", memberName+".jsonl"), TranscriptEntry{
+		_ = m.store.appendTranscript(swarmID, memberName, TranscriptEntry{
 			Time: now, Kind: "step", Title: "activity", Text: activity, Driver: driver, Model: model,
 		})
 	}
@@ -1807,6 +2444,7 @@ func (m *Manager) checkStalls(now time.Time) {
 						disableFindings: e.state.DisableFindings,
 						alert: Alert{
 							ID:        fmt.Sprintf("stuck-%d", e.state.HeadSeq),
+							SwarmID:   id,
 							Kind:      "stall",
 							Text:      reason,
 							Timestamp: now,
@@ -1824,7 +2462,6 @@ func (m *Manager) checkStalls(now time.Time) {
 		if now.Sub(e.idleSince) < m.opts.StallThreshold {
 			continue
 		}
-		// Compute deterministic reason + dedup signature.
 		var errs []string
 		for name, mem := range e.state.Members {
 			if !mem.Killed && mem.LastError != "" {
@@ -1858,11 +2495,12 @@ func (m *Manager) checkStalls(now time.Time) {
 			disableFindings: e.state.DisableFindings,
 			alert: Alert{
 				ID:        fmt.Sprintf("stall-%d", lastMsg.Seq),
+				SwarmID:   id,
 				Kind:      "stall",
 				Text:      reason,
 				Timestamp: now,
 			},
-			prompt: fmt.Sprintf("<swarm_monitor swarm_id=%q>[stall] %s. Call read_board / swarm(status) to inspect and dispatch next step or post [done].</swarm_monitor>", id, reason),
+			prompt: fmt.Sprintf("<swarm_monitor swarm_id=%q>[stall] %s. Call read_board / swarm(status) to inspect, dispatch next discussion/fix round, or merge branches and call swarm{action:\"finish\"}.</swarm_monitor>", id, reason),
 		})
 	}
 	m.mu.Unlock()
@@ -1999,6 +2637,7 @@ func (m *Manager) snapshotLocked(e *swarmEntry, tail, before int) *SwarmSnapshot
 			}
 			alerts = append(alerts, Alert{
 				ID:        "err-" + mem.Name,
+				SwarmID:   e.state.ID,
 				Kind:      kind,
 				Member:    mem.Name,
 				Text:      fmt.Sprintf("%s (%s): %s", mem.Name, mem.Driver, mem.LastError),
@@ -2085,7 +2724,7 @@ func (m *Manager) GetMemberDiff(ctx context.Context, swarmID, memberName string)
 	return InspectDiff(ctx, &cp, 64*1024)
 }
 
-// GetMemberTranscript returns the persisted log entries for a member.
+// GetMemberTranscript returns the persisted log entries for a member from swarms.db.
 func (m *Manager) GetMemberTranscript(swarmID, memberName string, limit int) ([]TranscriptEntry, error) {
 	m.mu.Lock()
 	e := m.swarms[swarmID]
@@ -2097,9 +2736,8 @@ func (m *Manager) GetMemberTranscript(swarmID, memberName string, limit int) ([]
 		m.mu.Unlock()
 		return nil, ErrMemberNotFound
 	}
-	path := filepath.Join(e.dir, "transcripts", memberName+".jsonl")
 	m.mu.Unlock()
-	return readTranscript(path, limit)
+	return m.store.readTranscript(swarmID, memberName, limit)
 }
 
 func (m *Manager) statusTableLocked(e *swarmEntry) string {
@@ -2115,6 +2753,9 @@ func (m *Manager) statusTableLocked(e *swarmEntry) string {
 		if mem.Branch != "" {
 			extra = " branch=" + mem.Branch
 		}
+		if mem.Brief != "" {
+			extra += " brief=" + fmt.Sprintf("%q", shortOneLine(mem.Brief, 72))
+		}
 		if mem.LastError != "" {
 			extra += " err=" + mem.LastError
 		}
@@ -2125,5 +2766,8 @@ func (m *Manager) statusTableLocked(e *swarmEntry) string {
 }
 
 func workerSystemPrompt(m MemberState) string {
-	return fmt.Sprintf("You are swarm member %q (role=%s, permission=%s) in a multi-agent team collaborating via a shared message board. Stay strictly within your brief, cite earlier posts by #seq instead of copying them, and address peers via @name (or @coordinator [done] when finished).", m.Name, m.Role, m.Permission)
+	if IsReadOnlyRole(m.Role) || m.Permission == PermReadOnly {
+		return fmt.Sprintf("You are swarm member %q (role=%s, permission=%s) in a multi-agent team collaborating via a shared message board. Inspect code/commits and peer arguments rigorously, cite earlier posts by #seq, bounce concrete issues directly back to @<author> across rounds, and endorse @coordinator [verified] only when verified clean.", m.Name, m.Role, m.Permission)
+	}
+	return fmt.Sprintf("You are swarm member %q (role=%s, permission=%s) in a multi-agent team collaborating via a shared message board. Stay within your brief, commit verified changes on your isolated branch when applicable, cite earlier posts by #seq, iterate directly with @<reviewer> / @<peer> on the roster until feedback converges, and report @coordinator [done] once verified.", m.Name, m.Role, m.Permission)
 }

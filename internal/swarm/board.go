@@ -1,15 +1,7 @@
 package swarm
 
 import (
-	"bufio"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -46,7 +38,7 @@ type ChannelInfo struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// BoardMessage is one append-only entry in board.jsonl.
+// BoardMessage is one append-only board entry persisted in swarms.db.
 type BoardMessage struct {
 	Seq      int64           `json:"seq"`
 	Agent    string          `json:"agent"`
@@ -62,7 +54,7 @@ type BoardMessage struct {
 // MemberState tracks one swarm participant (coordinator, native worker, or CLI worker).
 type MemberState struct {
 	Name              string    `json:"name"`
-	Role              string    `json:"role"`   // coordinator | worker | reviewer | narrator
+	Role              string    `json:"role"`   // dynamic role e.g. coordinator | worker | reviewer | architect | critic | verifier
 	Driver            string    `json:"driver"` // deepai | claude | agy | codex | opencode | cursor
 	Model             string    `json:"model,omitempty"`
 	Permission        string    `json:"permission,omitempty"`     // readonly | edit | full
@@ -71,6 +63,8 @@ type MemberState struct {
 	WriteRoot         string    `json:"write_root,omitempty"`
 	Branch            string    `json:"branch,omitempty"`
 	BaseCommit        string    `json:"base_commit,omitempty"`
+	Brief             string    `json:"brief,omitempty"`
+	ForkedFrom        string    `json:"forked_from,omitempty"`
 	SessionID         string    `json:"session_id,omitempty"`
 	ExternalSessionID string    `json:"external_session_id,omitempty"`
 	MemberToken       string    `json:"member_token,omitempty"`
@@ -87,13 +81,13 @@ type MemberState struct {
 	Activity          string    `json:"activity,omitempty"`
 	TurnStartedAt     time.Time `json:"turn_started_at,omitempty"`
 	LastError         string    `json:"last_error,omitempty"`
-	ErrorKind         string    `json:"error_kind,omitempty"` // auth | quota | timeout | error
+	ErrorKind         string    `json:"error_kind,omitempty"` // auth | quota | timeout | budget | error
 	Killed            bool      `json:"killed,omitempty"`
 	BriefSent         bool      `json:"brief_sent,omitempty"`
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
-// PublicMember strips internal auth tokens before returning to API/UI clients.
+// PublicCopy strips internal auth tokens before returning to API/UI clients.
 func (m *MemberState) PublicCopy(headSeq int64) MemberView {
 	unread := max(headSeq-m.LastReadSeq, 0)
 	return MemberView{
@@ -105,6 +99,8 @@ func (m *MemberState) PublicCopy(headSeq int64) MemberView {
 		WorkspaceMode:     m.WorkspaceMode,
 		WorkDir:           m.WorkDir,
 		Branch:            m.Branch,
+		Brief:             m.Brief,
+		ForkedFrom:        m.ForkedFrom,
 		SessionID:         m.SessionID,
 		ExternalSessionID: m.ExternalSessionID,
 		AddedBy:           m.AddedBy,
@@ -137,6 +133,8 @@ type MemberView struct {
 	WorkspaceMode     string    `json:"workspace_mode,omitempty"`
 	WorkDir           string    `json:"work_dir,omitempty"`
 	Branch            string    `json:"branch,omitempty"`
+	Brief             string    `json:"brief,omitempty"`
+	ForkedFrom        string    `json:"forked_from,omitempty"`
 	SessionID         string    `json:"session_id,omitempty"`
 	ExternalSessionID string    `json:"external_session_id,omitempty"`
 	AddedBy           string    `json:"added_by,omitempty"`
@@ -172,7 +170,7 @@ type PlanThread struct {
 	Tasks []string `json:"tasks,omitempty"`
 }
 
-// Plan is persisted as plan.json.
+// Plan is persisted in swarms.plan_json.
 type Plan struct {
 	Goal    PlanGoal          `json:"goal"`
 	Tasks   map[string]string `json:"tasks,omitempty"`
@@ -194,7 +192,7 @@ type SwarmConfig struct {
 	Review           RoleModelConfig `json:"review,omitempty"`
 }
 
-// SwarmState is persisted as members.json.
+// SwarmState is persisted in swarms + swarm_members tables in swarms.db.
 type SwarmState struct {
 	ID                      string                  `json:"id"`
 	Title                   string                  `json:"title"`
@@ -224,7 +222,8 @@ type MentionEdge struct {
 // Alert surfaces deterministic errors, quota limits, and stall warnings.
 type Alert struct {
 	ID        string    `json:"id"`
-	Kind      string    `json:"kind"` // error | quota | stall | worktree
+	SwarmID   string    `json:"swarm_id,omitempty"`
+	Kind      string    `json:"kind"` // error | quota | stall | budget | worktree
 	Member    string    `json:"member,omitempty"`
 	Text      string    `json:"text"`
 	Detail    string    `json:"detail,omitempty"`
@@ -271,129 +270,15 @@ type SwarmSnapshot struct {
 	UpdatedAt            time.Time               `json:"updated_at"`
 }
 
-// TranscriptEntry records one turn/event in a member's log file.
+// TranscriptEntry records one turn/event in swarm_transcripts.
 type TranscriptEntry struct {
 	Time     time.Time `json:"time"`
-	Kind     string    `json:"kind"` // prompt | assistant | tool | error | system
+	Kind     string    `json:"kind"` // prompt | assistant | step | error | system
 	Title    string    `json:"title,omitempty"`
 	Text     string    `json:"text"`
 	Driver   string    `json:"driver,omitempty"`
 	Model    string    `json:"model,omitempty"`
 	ExitCode int       `json:"exit_code,omitempty"`
-}
-
-func writeFileAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.%d.%d.tmp", path, os.Getpid(), time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-func writeJSONFile(path string, v any) error {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, data)
-}
-
-func readJSONFile[T any](path string) (T, bool, error) {
-	var zero T
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return zero, false, nil
-		}
-		return zero, false, err
-	}
-	if err := json.Unmarshal(data, &zero); err != nil {
-		return zero, false, err
-	}
-	return zero, true, nil
-}
-
-func appendJSONLine(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(data)
-	cerr := f.Close()
-	if werr != nil {
-		return werr
-	}
-	return cerr
-}
-
-func readBoardMessages(path string) ([]BoardMessage, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-	var out []BoardMessage
-	r := bufio.NewReaderSize(f, 64*1024)
-	for {
-		raw, rerr := r.ReadBytes('\n')
-		if len(raw) > 0 {
-			line := strings.TrimSpace(string(raw))
-			if line != "" {
-				var m BoardMessage
-				if json.Unmarshal([]byte(line), &m) == nil {
-					out = append(out, m)
-				}
-			}
-		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				return out, nil
-			}
-			return out, rerr
-		}
-	}
-}
-
-func readTranscript(path string, limit int) ([]TranscriptEntry, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-	var out []TranscriptEntry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var e TranscriptEntry
-		if json.Unmarshal([]byte(line), &e) == nil {
-			out = append(out, e)
-		}
-	}
-	if limit > 0 && len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out, sc.Err()
 }
 
 func computeEdges(msgs []BoardMessage, members map[string]*MemberState) []MentionEdge {

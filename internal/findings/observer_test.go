@@ -2,9 +2,8 @@ package findings
 
 import (
 	"context"
-	"encoding/json"
+	"database/sql"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +13,30 @@ import (
 	"github.com/millken/deepai/pkg/llm"
 	"github.com/millken/deepai/pkg/models"
 )
+
+func seedSwarmMessagesForTest(t *testing.T, swarmDBPath, swarmID, agent, text string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", swarmDBPath+sqliteDSNParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS swarm_messages (
+			swarm_id TEXT NOT NULL,
+			seq INTEGER NOT NULL,
+			agent TEXT NOT NULL,
+			channel TEXT NOT NULL DEFAULT 'main',
+			text TEXT NOT NULL,
+			control_json TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (swarm_id, seq)
+		);
+		INSERT INTO swarm_messages (swarm_id, seq, agent, channel, text, control_json) VALUES (?, 1, ?, 'main', ?, '');
+	`, swarmID, agent, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 type fakeProvider struct {
 	mu      sync.Mutex
@@ -136,31 +159,20 @@ func TestObserverSecretEnumeratorFailClosed(t *testing.T) {
 func TestObserverSwarmCompletedEdgeOnly(t *testing.T) {
 	t.Parallel()
 	deckHome := t.TempDir()
-	boardsDir := filepath.Join(deckHome, "swarms")
-	swarmDir := filepath.Join(boardsDir, "sw-42")
-	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	entry, _ := json.Marshal(map[string]any{
-		"seq":   1,
-		"agent": "reviewer",
-		"text":  "Side note: pre-existing race in internal/bot/queue.go:88 token=raw_secret_abc",
-	})
-	if err := os.WriteFile(filepath.Join(swarmDir, "board.jsonl"), append(entry, '\n'), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	swarmDB := filepath.Join(deckHome, "swarms.db")
+	seedSwarmMessagesForTest(t, swarmDB, "sw-42", "reviewer", "Side note: pre-existing race in internal/bot/queue.go:88 token=raw_secret_abc")
 
 	reply := `{"findings":[{"title":"Race in queue.go","detail":"Unprotected access at internal/bot/queue.go:88","files":["internal/bot/queue.go"],"evidence":"token=raw_secret_abc","axis":"project_domain","target_hint":"code_or_issue","severity":"high"}]}`
 	prov := &fakeProvider{reply: reply}
 	dbPath := filepath.Join(t.TempDir(), "findings.db")
 	metrics := newTestMetrics()
 	svc, err := NewService(Config{
-		DBPath:         dbPath,
-		AppHome:        deckHome,
-		SwarmBoardsDir: boardsDir,
-		Secrets:        staticSecrets{vals: []string{"raw_secret_abc"}},
-		Models:         fakeModels{allowed: map[string]bool{"m1": true}, provider: prov},
-		Metrics:        metrics,
+		DBPath:      dbPath,
+		AppHome:     deckHome,
+		SwarmDBPath: swarmDB,
+		Secrets:     staticSecrets{vals: []string{"raw_secret_abc"}},
+		Models:      fakeModels{allowed: map[string]bool{"m1": true}, provider: prov},
+		Metrics:     metrics,
 	})
 	if err != nil {
 		t.Fatal(err)

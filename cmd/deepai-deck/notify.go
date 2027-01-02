@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/millken/deepai-deck/internal/bot"
@@ -15,7 +16,11 @@ import (
 )
 
 // notifier is the process-wide desktop notifier (nil in ephemeral mode).
-var notifier *notify.Notifier
+var (
+	notifier        *notify.Notifier
+	notifiedSwarmMu sync.Mutex
+	notifiedSwarms  = map[string]struct{}{}
+)
 
 // startNotifier wires the desktop notifier to ~/.deepai/deck/notify.json and
 // keeps following that file so `deepai-deck notify on|off` and the web
@@ -177,7 +182,20 @@ func dispatchNotify(e bot.Event) {
 		notifier.Submit("workflow", title+"："+name, preview(errMsg, 160))
 	case bot.EventSwarmUpdated:
 		snap, ok := e.Swarm.(*swarm.SwarmSnapshot)
-		if !ok || snap.Status != swarm.SwarmCompleted {
+		if !ok || snap == nil || snap.ID == "" {
+			return
+		}
+		if snap.Status != swarm.SwarmCompleted {
+			notifiedSwarmMu.Lock()
+			delete(notifiedSwarms, snap.ID)
+			notifiedSwarmMu.Unlock()
+			return
+		}
+		notifiedSwarmMu.Lock()
+		_, already := notifiedSwarms[snap.ID]
+		notifiedSwarms[snap.ID] = struct{}{}
+		notifiedSwarmMu.Unlock()
+		if already {
 			return
 		}
 		body := ""

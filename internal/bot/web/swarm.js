@@ -192,7 +192,7 @@ export class SwarmPaneController {
   }
 
   applyAlert(alert) {
-    if (!this.snapshot || !alert) return;
+    if (!this.snapshot || !alert || (alert.swarm_id && alert.swarm_id !== this.snapshot.id)) return;
     if (!this.snapshot.alerts) this.snapshot.alerts = [];
     this.snapshot.alerts.unshift(alert);
     if (this.snapshot.alerts.length > 20) this.snapshot.alerts.length = 20;
@@ -425,6 +425,7 @@ export class SwarmPaneController {
     list.innerHTML = (s.members || []).map((m) => {
       const permBadge = m.permission === "readonly" ? '<span class="badge ok">readonly</span>' : "";
       const wtBadge = m.branch ? `<span class="badge">${esc(m.branch)}</span>` : "";
+      const brief = m.brief ? `<div class="muted xs" style="margin-top:4px">${esc(shortErr(m.brief, 160))}</div>` : "";
       const act = m.status === "working" && m.activity ? `<div class="member-activity">⚡ ${esc(m.activity)}</div>` : "";
       const err = m.last_error ? `<div class="alert-bar">${esc(m.last_error)}</div>` : "";
       const killBtn = m.name !== "coordinator" && !m.killed
@@ -448,6 +449,7 @@ export class SwarmPaneController {
           <span>unread: ${m.unread || 0}</span>
           ${wtBadge}
         </div>
+        ${brief}
         ${act}
         ${err}
       </div>`;

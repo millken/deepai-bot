@@ -734,6 +734,9 @@ func (m *Manager) DeleteBot(ctx context.Context, id string, force bool) error {
 		s.bus.close()
 	}
 
+	if sm := m.Swarm(); sm != nil {
+		sm.AbortByBot(ctx, id)
+	}
 	if sched != nil {
 		if err := sched.DeleteByBot(ctx, id); err != nil {
 			return err
@@ -1061,6 +1064,9 @@ func (m *Manager) DeleteSessionForBot(botID, id string) error {
 	}
 	if ownedDir != "" {
 		_ = os.RemoveAll(ownedDir)
+	}
+	if sm := m.Swarm(); sm != nil {
+		sm.AbortBySession(context.Background(), id)
 	}
 	delEvt := Event{BotID: effectiveBotID(s.botID), SessionID: id, Type: EventSessionDeleted}
 	s.bus.publish(delEvt)
@@ -1589,7 +1595,9 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 		}()
 		extraTools := t.extraTools
 		promptExtra := t.systemPromptExtra
-		if sm := m.Swarm(); sm != nil {
+		swarmAllowed := (len(t.botProfile.ToolAllowlist) == 0 || tools.MatchAllowlist("swarm", t.botProfile.ToolAllowlist)) &&
+			(len(t.toolAllowlist) == 0 || tools.MatchAllowlist("swarm", t.toolAllowlist))
+		if sm := m.Swarm(); sm != nil && swarmAllowed {
 			lastContent := ""
 			if len(history) > 0 {
 				lastContent = history[len(history)-1].Content
@@ -1639,9 +1647,10 @@ func (m *Manager) runTurn(ctx context.Context, s *session, t *activeTurn, conv C
 		if swID := sm.SwarmIDForSession(s.id); swID != "" {
 			s.mu.Lock()
 			s.swarmID = swID
+			hasPendingWake := len(s.queue) > 0
 			s.mu.Unlock()
 			sm.SetCoordinatorState(swID, swarm.StatusWaiting, "")
-			if runErr == nil && out != nil && strings.TrimSpace(out.FinalOutput) != "" {
+			if !hasPendingWake && runErr == nil && out != nil && strings.TrimSpace(out.FinalOutput) != "" {
 				sm.CompleteIfIdle(swID)
 			}
 		}

@@ -6,7 +6,7 @@
 
 ## 数据目录与环境变量
 
-- 默认状态目录：`~/.deepai/deck/`（`deck.db`、`deck.json`、`deck.log`、`token`、`swarms/`、`worktrees/`、`bots/`）。
+- 默认状态目录：`~/.deepai/deck/`（`deck.db`、`swarms.db`、`findings.db`、`deck.json`、`deck.log`、`token`、`worktrees/`、`bots/`）。
 - 环境变量：`DEEPAI_DECK_ADDR`、`DEEPAI_DECK_TOKEN`。
 
 ## 构建与安装

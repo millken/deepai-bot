@@ -243,4 +243,58 @@ func TestSwarmBotScopingAndExplicitSessionWorkDir(t *testing.T) {
 	if okResp.StatusCode != http.StatusOK {
 		t.Fatalf("bot-b GET /v1/swarms/{id} status=%d, want 200", okResp.StatusCode)
 	}
+
+	// Non-admin RoleUser token must get 403 on PUT/PATCH /v1/swarms/config and unregistered work_dir.
+	for _, mth := range []string{http.MethodPut, http.MethodPatch} {
+		cfgResp := doReq(mth, "/v1/swarms/config", tokB.Token, map[string]any{
+			"review": map[string]string{"permission": "full"},
+		})
+		cfgResp.Body.Close()
+		if cfgResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("non-admin %s /v1/swarms/config status=%d, want 403", mth, cfgResp.StatusCode)
+		}
+	}
+	unregDir := t.TempDir()
+	unregResp := doReq(http.MethodPost, "/v1/swarms", tokB.Token, map[string]any{
+		"bot_id":   "bot-b",
+		"work_dir": unregDir,
+		"title":    "Unregistered Dir",
+	})
+	unregResp.Body.Close()
+	if unregResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-admin POST /v1/swarms unregistered work_dir status=%d, want 403", unregResp.StatusCode)
+	}
+
+	// App-token GET /v1/swarms/{id}/messages must NOT advance coordinator.LastReadSeq.
+	if _, err := sm.PostMessage(stB.ID, "w1", "main", "update from worker"); err != nil {
+		t.Fatal(err)
+	}
+	msgGet := doReq(http.MethodGet, "/v1/swarms/"+stB.ID+"/messages", tokB.Token, nil)
+	msgGet.Body.Close()
+	if msgGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET /messages status=%d, want 200", msgGet.StatusCode)
+	}
+	snapAfterGet, err := sm.GetSnapshot(stB.ID, 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mv := range snapAfterGet.Members {
+		if mv.Name == "coordinator" && mv.LastReadSeq != 0 {
+			t.Fatalf("GET /messages mutated coordinator.LastReadSeq to %d, want 0", mv.LastReadSeq)
+		}
+	}
+
+	// Restricted bot ToolAllowlist must block external CLI drivers in CheckBotDriverAllowed.
+	_, err = m.CreateBot(t.Context(), CreateBotRequest{
+		ID:            "bot-locked",
+		Name:          "Locked",
+		ToolAllowlist: []string{"read_file"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := &SwarmHost{Manager: m}
+	if err := host.CheckBotDriverAllowed(t.Context(), "bot-locked", swarm.DriverClaude); err == nil {
+		t.Fatal("expected restricted bot ToolAllowlist to reject external CLI driver")
+	}
 }

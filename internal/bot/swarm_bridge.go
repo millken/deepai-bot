@@ -14,10 +14,12 @@ import (
 	"github.com/millken/deepai-deck/internal/findings"
 	"github.com/millken/deepai-deck/internal/swarm"
 	"github.com/millken/deepai/pkg/agent"
+	"github.com/millken/deepai/pkg/models"
+	"github.com/millken/deepai/pkg/tools"
 )
 
 // SetSwarmManager attaches the heterogeneous Swarm Manager to this bot.Manager
-// so every session turn receives swarm tools, /swarm kickoff instructions,
+// so eligible session turns receive swarm tools, /swarm kickoff instructions,
 // and live SSE/WS swarm_* broadcasts.
 func (m *Manager) SetSwarmManager(sm *swarm.Manager) {
 	m.mu.Lock()
@@ -58,6 +60,12 @@ type SwarmHost struct {
 	Manager *Manager
 }
 
+var (
+	_ swarm.Host                       = (*SwarmHost)(nil)
+	_ swarm.BotDriverChecker           = (*SwarmHost)(nil)
+	_ swarm.CoordinatorHistoryProvider = (*SwarmHost)(nil)
+)
+
 func (h *SwarmHost) HasNativeModel(alias string) bool {
 	return h.Manager.opts.Runtime.HasModel(alias)
 }
@@ -75,12 +83,48 @@ func (h *SwarmHost) NativeModels() []string {
 	return out
 }
 
+func (h *SwarmHost) CheckBotDriverAllowed(ctx context.Context, botID, driver string) error {
+	if driver == "" || driver == swarm.DriverDeepAI || h.Manager == nil || h.Manager.bots == nil {
+		return nil
+	}
+	bid := effectiveBotID(botID)
+	profile, err := h.Manager.bots.GetBot(ctx, bid)
+	if err != nil {
+		return err
+	}
+	if len(profile.ToolAllowlist) > 0 && !tools.MatchAllowlist("bash", profile.ToolAllowlist) {
+		return fmt.Errorf("%w: bot %q tool allowlist forbids external CLI subprocess driver %q", swarm.ErrForbidden, bid, driver)
+	}
+	return nil
+}
+
+func (h *SwarmHost) CoordinatorHistory(botID, sessionID string) []models.Message {
+	if h.Manager == nil || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	_, msgs, err := h.Manager.GetSessionForBot(effectiveBotID(botID), sessionID)
+	if err != nil {
+		return nil
+	}
+	return msgs
+}
+
 func (h *SwarmHost) RunNativeWorkerTurn(ctx context.Context, req swarm.NativeTurnRequest) (swarm.NativeTurnResult, error) {
 	conv, err := h.Manager.opts.Runtime.NewConversation(req.SessionID)
 	if err != nil {
 		return swarm.NativeTurnResult{}, err
 	}
 	defer func() { _ = conv.Close() }()
+
+	botID := effectiveBotID(req.BotID)
+	var botAllowlist []string
+	var botExt BotExtensions
+	if h.Manager.bots != nil {
+		if profile, perr := h.Manager.bots.GetBot(ctx, botID); perr == nil {
+			botAllowlist = profile.ToolAllowlist
+			botExt = profile.Extensions.Clone()
+		}
+	}
 
 	model := strings.TrimSpace(req.Model)
 	if model == "" || !h.Manager.opts.Runtime.HasModel(model) {
@@ -95,7 +139,10 @@ func (h *SwarmHost) RunNativeWorkerTurn(ctx context.Context, req swarm.NativeTur
 		TurnID:            "swturn_" + randomHex(6),
 		Model:             model,
 		Messages:          req.History,
-		BotID:             req.BotID,
+		BotID:             botID,
+		MemoryUserID:      "bot:" + botID,
+		BotToolAllowlist:  botAllowlist,
+		Extensions:        botExt,
 		SystemPromptExtra: req.SystemPrompt,
 		ToolAllowlist:     allowlist,
 		WorkDir:           req.WorkDir,
@@ -220,6 +267,19 @@ func (s *Server) requireSwarmWrite(w http.ResponseWriter, r *http.Request) (*swa
 	return sm, true
 }
 
+func (s *Server) requireSwarmAdmin(w http.ResponseWriter, r *http.Request) (*swarm.Manager, bool) {
+	if !principalFromContext(r.Context()).IsAdmin() {
+		writeError(w, http.StatusForbidden, "forbidden", "admin role required to modify global swarm config")
+		return nil, false
+	}
+	sm := s.m.Swarm()
+	if sm == nil {
+		writeError(w, http.StatusNotFound, "not_found", "swarm manager disabled")
+		return nil, false
+	}
+	return sm, true
+}
+
 // authorizeSwarmAccess checks that an app-authenticated principal is allowed to
 // access the bot that owns swarmID. Member-token requests are already bound to
 // a single swarm by swarmOrAppAuth.
@@ -257,7 +317,7 @@ func (s *Server) handleGetSwarmConfig(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePutSwarmConfig(w http.ResponseWriter, r *http.Request) {
-	sm, ok := s.requireSwarmWrite(w, r)
+	sm, ok := s.requireSwarmAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -274,7 +334,7 @@ func (s *Server) handlePutSwarmConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePatchSwarmConfig(w http.ResponseWriter, r *http.Request) {
-	sm, ok := s.requireSwarmWrite(w, r)
+	sm, ok := s.requireSwarmAdmin(w, r)
 	if !ok {
 		return
 	}
@@ -358,6 +418,21 @@ func (s *Server) handleCreateSwarm(w http.ResponseWriter, r *http.Request) {
 			}
 			workDir = cmp.Or(sess.WorkDir, canon)
 		}
+	} else if workDir != "" {
+		canon, wdErr := validateWorkspaceDir(workDir)
+		if wdErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_path", wdErr.Error())
+			return
+		}
+		if !s.m.opts.MultiWorkspace && s.m.opts.WorkDir != "" && canon != canonicalDir(s.m.opts.WorkDir) {
+			writeError(w, http.StatusForbidden, "forbidden_path", fmt.Sprintf("%s: %s", ErrForbiddenPath, workDir))
+			return
+		}
+		if !p.IsAdmin() && !s.isAllowedNonAdminWorkspace(canon) {
+			writeError(w, http.StatusForbidden, "forbidden_path", fmt.Sprintf("%s: workspace %s is not registered", ErrForbiddenPath, workDir))
+			return
+		}
+		workDir = canon
 	}
 	st, outSessionID, turnID, submitErr, err := s.m.launchSwarm(r.Context(), sm, botID, sessionID, workDir, req.Title, req.Prompt, coordModel, override, req.Members, req.DisableFindings)
 	if submitErr != nil {
@@ -414,7 +489,7 @@ func (m *Manager) launchSwarm(
 		if mreq.AddedBy == "" {
 			mreq.AddedBy = "user"
 		}
-		if _, err := sm.AddMember(ctx, st.ID, mreq); err != nil {
+		if _, err := sm.AddMembers(ctx, st.ID, mreq); err != nil {
 			return st, sessionID, "", nil, err
 		}
 	}
@@ -453,12 +528,15 @@ func (s *Server) handleAddSwarmMember(w http.ResponseWriter, r *http.Request) {
 		Permission string   `json:"permission"`
 		Workspace  string   `json:"workspace"`
 		Brief      string   `json:"brief"`
+		Fork       string   `json:"fork"`
+		Tasks      []string `json:"tasks"`
+		Count      int      `json:"n"`
 		Channels   []string `json:"channels"`
 	}
 	if !readJSON(w, r, &req, false) {
 		return
 	}
-	mv, err := sm.AddMember(r.Context(), r.PathValue("id"), swarm.AddMemberRequest{
+	views, err := sm.AddMembers(r.Context(), r.PathValue("id"), swarm.AddMemberRequest{
 		Name:          req.Name,
 		Role:          req.Role,
 		Driver:        req.Driver,
@@ -466,6 +544,9 @@ func (s *Server) handleAddSwarmMember(w http.ResponseWriter, r *http.Request) {
 		Permission:    req.Permission,
 		WorkspaceMode: req.Workspace,
 		Brief:         req.Brief,
+		Fork:          req.Fork,
+		Tasks:         req.Tasks,
+		Count:         req.Count,
 		Channels:      req.Channels,
 		AddedBy:       "user",
 	})
@@ -473,7 +554,11 @@ func (s *Server) handleAddSwarmMember(w http.ResponseWriter, r *http.Request) {
 		swarmErrorStatus(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, mv)
+	if len(views) == 1 {
+		writeJSON(w, http.StatusCreated, views[0])
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"members": views})
 }
 
 func (s *Server) handleUpdateSwarmMember(w http.ResponseWriter, r *http.Request) {
@@ -509,12 +594,13 @@ func (s *Server) handleFinishSwarm(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Summary string `json:"summary"`
+		Force   bool   `json:"force"`
 	}
 	if !readJSON(w, r, &req, true) {
 		return
 	}
 	id := r.PathValue("id")
-	if err := sm.FinishSwarm(id, req.Summary); err != nil {
+	if err := sm.FinishSwarmWithForce(r.Context(), id, "user", req.Summary, req.Force); err != nil {
 		swarmErrorStatus(w, err)
 		return
 	}
@@ -613,10 +699,9 @@ func (s *Server) handleGetSwarmMessages(w http.ResponseWriter, r *http.Request) 
 	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	ch := strings.TrimSpace(r.URL.Query().Get("channel"))
+	// Only member-token requests advance that member's read cursor; external
+	// app-token GETs pass reader="" so read-only queries never mutate state.
 	reader, _ := r.Context().Value(swarmMemberCtxKey{}).(string)
-	if reader == "" {
-		reader = "coordinator"
-	}
 	msgs, head, _, err := sm.ReadBoard(r.PathValue("id"), reader, since, limit, ch)
 	if err != nil {
 		swarmErrorStatus(w, err)
@@ -653,7 +738,6 @@ func (s *Server) handlePostSwarmMessage(w http.ResponseWriter, r *http.Request) 
 		swarmErrorStatus(w, err)
 		return
 	}
-	// If the user posted directly from the Board UI targeting @coordinator, wake it.
 	if sender == "user" && (containsStr(msg.Mentions, "coordinator") || msg.All) {
 		if snap, serr := sm.GetSnapshot(r.PathValue("id"), 5, 0); serr == nil && snap.CoordinatorSessionID != "" {
 			prompt := fmt.Sprintf("<swarm_wakeup swarm_id=%q>\nUser posted #%d on the swarm board:\n%s\n</swarm_wakeup>", snap.ID, msg.Seq, msg.Text)
@@ -746,5 +830,4 @@ func containsStr(list []string, target string) bool {
 	return false
 }
 
-// Keep json import explicit for future response shaping.
 var _ = json.Marshal

@@ -102,6 +102,7 @@ func PrepareWorkspace(ctx context.Context, baseDir, worktreesRoot, swarmID, memb
 	_ = os.RemoveAll(wtDir)
 	switch mode {
 	case "share":
+		_, _ = runGit(ctx, repoRoot, "worktree", "prune")
 		if _, err := runGit(ctx, repoRoot, "worktree", "add", "-B", branch, wtDir, baseCommit); err != nil {
 			return "", "", "", "", err
 		}
@@ -240,6 +241,13 @@ func CleanupWorkspace(ctx context.Context, m *MemberState, baseDir string, force
 		_ = os.RemoveAll(m.WorkDir)
 		if rerr == nil {
 			_, _ = runGit(ctx, repoRoot, "worktree", "prune")
+			if m.Branch != "" {
+				delFlag := "-d"
+				if force {
+					delFlag = "-D"
+				}
+				_, _ = runGit(ctx, repoRoot, "branch", delFlag, m.Branch)
+			}
 		}
 	case "branch":
 		_ = os.RemoveAll(m.WorkDir)
