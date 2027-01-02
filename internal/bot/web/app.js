@@ -145,6 +145,29 @@ function updateWorkflowIndicators() {
   workflowPane.renderRail($("railWorkflows"));
 }
 
+// Streaming deltas arrive far faster than paint; re-parsing the whole reply on
+// every delta is O(n²). Coalesce to one markdown render per animation frame and
+// only auto-scroll when the reader is already near the bottom.
+let pendingStream = null;
+
+function flushStreamRender() {
+  const p = pendingStream;
+  pendingStream = null;
+  if (!p) return;
+  const log = $("chatLog");
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  const body = p.el.querySelector(".msg-body");
+  if (body) body.innerHTML = renderMarkdown(p.text);
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+function scheduleStreamRender(el, text) {
+  if (pendingStream && pendingStream.el !== el) flushStreamRender();
+  const idle = !pendingStream;
+  pendingStream = { el, text };
+  if (idle) requestAnimationFrame(flushStreamRender);
+}
+
 function appendMessageEl(role, content, meta = {}) {
   const hero = $("chatLog").querySelector(".empty-hero");
   if (hero) hero.remove();
@@ -979,8 +1002,7 @@ function handleEvent(e, sub = "") {
         state.streamingEl = appendMessageEl("ai", "");
       }
       state.streamingText += e.text || "";
-      state.streamingEl.querySelector(".msg-body").innerHTML = renderMarkdown(state.streamingText);
-      $("chatLog").scrollTop = $("chatLog").scrollHeight;
+      scheduleStreamRender(state.streamingEl, state.streamingText);
       updateStatusBar();
       break;
     case "tool_call_start":

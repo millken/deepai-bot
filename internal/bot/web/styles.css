@@ -245,6 +245,12 @@ select:focus, input:focus, textarea:focus { outline: none; border-color: var(--p
   overflow-x: auto;
   font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
+.code-lang {
+  position: absolute; top: 7px; left: 10px;
+  font: 10.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted); pointer-events: none; user-select: none;
+}
+.code-wrap:has(.code-lang) pre { padding-top: 24px; }
 .copy-btn {
   position: absolute; top: 6px; right: 6px;
   font-size: 11px; padding: 2px 7px; border-radius: 6px;
