@@ -845,14 +845,21 @@ function connectWS() {
   state.wsGlobalSubscribed = false;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const q = getToken() ? `?token=${encodeURIComponent(getToken())}` : "";
+  const isReconnect = Boolean(state.wsHadOpen);
   const ws = new WebSocket(`${proto}//${location.host}/v1/ws${q}`);
   state.ws = ws;
   ws.onopen = () => {
+    state.wsHadOpen = true;
     $("connDot").className = "dot connected";
     $("connLabel").textContent = "live";
     ws.send(JSON.stringify({ op: "subscribe", session_id: "*", since: -1 }));
     state.wsGlobalSubscribed = true;
     if (state.activeSession) subscribeWS(state.activeSession.id, true);
+    if (isReconnect && (workflowPane.isOpen() || workflowPane.activeRunCount() > 0)) {
+      workflowPane.refreshRuns().then(() => {
+        if (workflowPane.selectedRunId) workflowPane.selectRun(workflowPane.selectedRunId, false);
+      });
+    }
   };
   ws.onclose = () => {
     state.wsSubscribed = null;

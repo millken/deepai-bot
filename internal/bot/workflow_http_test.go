@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/millken/deepai-deck/internal/findings"
 	"github.com/millken/deepai-deck/internal/schedule"
 	"github.com/millken/deepai-deck/internal/wfsvc"
 	"github.com/millken/deepai/pkg/hook"
@@ -77,6 +78,7 @@ func newTestWorkflowEnv(t *testing.T, workDir string, h hook.Emitter) (*Manager,
 		DefaultWorkDir: workDir,
 		Models:         modelsReg,
 		OnEvent:        WorkflowOnEvent(m),
+		RecordFinding:  WorkflowRecordFinding(m),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -717,5 +719,235 @@ func TestWorkflowDeleteScriptAndRun(t *testing.T) {
 		if _, ok := cleanMap[key]; !ok {
 			t.Fatalf("clean response missing snake_case key %q: %s", key, string(rawClean))
 		}
+	}
+}
+
+func TestWorkflowFindingsReportPersistsToFindingsDB(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	m, wfMgr, srv, _ := newTestWorkflowEnv(t, workDir, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	fSvc, err := findings.NewService(findings.Config{
+		DBPath:          filepath.Join(t.TempDir(), "findings.db"),
+		AppHome:         t.TempDir(),
+		DisableObserver: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fSvc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = fSvc.Close(context.Background()) })
+	m.SetFindingsService(fSvc)
+
+	const findingsWF = `/* deepai-workflow
+name: audit-findings
+description: Persists findings directly to findings.db
+*/
+workflow(async () => {
+  phase("report");
+  const r1 = await findings.report([
+    {
+      title: "Race on session map",
+      detail: "Concurrent writes to session map without mutex",
+      severity: "critical",
+      files: ["pkg/session/map.go"],
+      evidence: "map.go:42",
+      dedupKey: "race-session-map",
+    },
+    {
+      title: "Unbounded retry loop",
+      detail: "Retry loop lacks max attempts",
+      severity: "medium",
+      files: ["pkg/client/retry.go"],
+    },
+  ]);
+  const r2 = await findings.report({
+    title: "Race on session map",
+    detail: "Duplicate report in same run",
+    severity: "high",
+    files: ["pkg/session/map.go"],
+    dedupKey: "race-session-map",
+  });
+  return { r1, r2 };
+});
+`
+	if _, err := wfMgr.SaveScript(workDir, "audit-findings", findingsWF); err != nil {
+		t.Fatalf("SaveScript: %v", err)
+	}
+
+	rv, err := wfMgr.StartRun(t.Context(), wfsvc.RunRequest{
+		WorkDir: workDir,
+		Name:    "audit-findings",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	done, err := wfMgr.WaitRun(t.Context(), rv.RunID)
+	if err != nil {
+		t.Fatalf("WaitRun: %v", err)
+	}
+	if done.Outcome != workflow.OutcomeOK {
+		t.Fatalf("Outcome = %s (err=%s), want ok", done.Outcome, done.Error)
+	}
+	if done.FindingsRecorded != 3 {
+		t.Fatalf("FindingsRecorded = %d, want 3", done.FindingsRecorded)
+	}
+
+	items, err := fSvc.Store().ListFindings(t.Context(), findings.ListOptions{
+		WorkDir: workDir,
+		Status:  findings.StatusOpen,
+	})
+	if err != nil {
+		t.Fatalf("ListFindings: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("persisted findings = %d, want 2 deduplicated rows: %+v", len(items), items)
+	}
+	var sawDeduped bool
+	for _, it := range items {
+		if it.Source != findings.SourceWorkflow || it.SignalKind != findings.SignalWorkflowReport {
+			t.Fatalf("unexpected source/signal: %+v", it)
+		}
+		if it.Title == "Race on session map" {
+			sawDeduped = true
+			if it.Severity != findings.SeverityHigh || it.OccurrenceCount != 2 {
+				t.Fatalf("deduped finding = %+v, want severity=high occurrence_count=2", it)
+			}
+		}
+	}
+	if !sawDeduped {
+		t.Fatalf("missing deduplicated finding in %+v", items)
+	}
+}
+
+func TestWorkflowNonAdminCrossWorkspaceAndGlobalIsolation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	secretDir := t.TempDir()
+	m, wfMgr, _, roTok := newTestWorkflowEnv(t, workDir, nil)
+
+	tokStore := NewMemoryTokenStore()
+	userRec, err := tokStore.CreateToken(t.Context(), CreateTokenRequest{
+		Name: "user-test",
+		Role: RoleUser,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roRec, err := tokStore.CreateToken(t.Context(), CreateTokenRequest{
+		Name: "ro-test",
+		Role: RoleReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = roTok
+	srv := NewServer(ServerOptions{
+		Manager:      m,
+		Token:        "admin-tok",
+		Tokens:       tokStore,
+		DisableWebUI: true,
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if _, err := wfMgr.SaveScript(workDir, "sample-report", testArtifactWFSource); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wfMgr.SaveScriptInScope(workDir, "global", "shared-global", testArtifactWFSource); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-admin RoleUser cannot write/delete global scripts or promote to global.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodPut, "/v1/workflows/script", map[string]any{"work_dir": workDir, "scope": "global", "name": "pwn", "source_code": testArtifactWFSource}},
+		{http.MethodDelete, "/v1/workflows/script?name=shared-global&scope=global&work_dir=" + workDir, nil},
+		{http.MethodPost, "/v1/workflows/promote", map[string]any{"work_dir": workDir, "name": "sample-report"}},
+	} {
+		r := doWFReq(t, ts.URL, tc.method, tc.path, userRec.Token, tc.body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusForbidden {
+			t.Fatalf("non-admin %s %s status=%d, want 403", tc.method, tc.path, r.StatusCode)
+		}
+	}
+
+	// Admin runs a workflow in an unregistered secretDir; non-admin tokens cannot inspect/read/delete it without work_dir.
+	if _, err := wfMgr.SaveScript(secretDir, "sample-report", testArtifactWFSource); err != nil {
+		t.Fatal(err)
+	}
+	secretRun, err := wfMgr.StartRun(t.Context(), wfsvc.RunRequest{
+		WorkDir: secretDir,
+		Name:    "sample-report",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wfMgr.WaitRun(t.Context(), secretRun.RunID); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tok := range []string{userRec.Token, roRec.Token} {
+		for _, p := range []string{
+			"/v1/workflows/runs/" + secretRun.RunID,
+			"/v1/workflows/runs/" + secretRun.RunID + "/events",
+			"/v1/workflows/runs/" + secretRun.RunID + "/artifacts/report.md",
+		} {
+			r := doWFReq(t, ts.URL, http.MethodGet, p, tok, nil)
+			r.Body.Close()
+			if r.StatusCode != http.StatusForbidden {
+				t.Fatalf("cross-workspace GET %s status=%d, want 403", p, r.StatusCode)
+			}
+		}
+	}
+	delResp := doWFReq(t, ts.URL, http.MethodDelete, "/v1/workflows/runs/"+secretRun.RunID, userRec.Token, nil)
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-workspace DELETE run status=%d, want 403", delResp.StatusCode)
+	}
+}
+
+func TestWorkflowArtifactStoredXSSHeaders(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	_, wfMgr, srv, _ := newTestWorkflowEnv(t, workDir, nil)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	if _, err := wfMgr.SaveScript(workDir, "sample-report", testArtifactWFSource); err != nil {
+		t.Fatal(err)
+	}
+	rv, err := wfMgr.StartRun(t.Context(), wfsvc.RunRequest{
+		WorkDir: workDir,
+		Name:    "sample-report",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := wfMgr.WaitRun(t.Context(), rv.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(done.OutDir, "xss.html"), []byte("<script>alert(1)</script>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := doWFReq(t, ts.URL, http.MethodGet, "/v1/workflows/runs/"+done.RunID+"/artifacts/xss.html?work_dir="+workDir, "admin-tok", nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET xss.html status=%d, want 200", resp.StatusCode)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") {
+		t.Fatalf("CSP = %q, want sandbox policy", csp)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment") {
+		t.Fatalf("Content-Disposition = %q, want attachment", cd)
 	}
 }

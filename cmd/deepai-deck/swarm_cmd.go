@@ -39,6 +39,10 @@ func resolveCLIToken() string {
 }
 
 func appAPIRequest(method, url, bearer, memberToken string, body any) (*http.Response, error) {
+	return appAPIRequestWithTimeout(method, url, bearer, memberToken, body, 30*time.Second)
+}
+
+func appAPIRequestWithTimeout(method, url, bearer, memberToken string, body any, timeout time.Duration) (*http.Response, error) {
 	var rdr io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -59,7 +63,7 @@ func appAPIRequest(method, url, bearer, memberToken string, body any) (*http.Res
 	} else if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	return (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	return (&http.Client{Timeout: timeout}).Do(req)
 }
 
 func newSwarmCmd() *cobra.Command {

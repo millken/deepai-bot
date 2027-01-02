@@ -274,6 +274,7 @@ func runServe(ctx context.Context, f serveFlags) error {
 		Temperature:     rt.Temperature,
 		SandboxBaseDir:  rt.SandboxBaseDir,
 		OnEvent:         bot.WorkflowOnEvent(mgr),
+		RecordFinding:   bot.WorkflowRecordFinding(mgr),
 	})
 	if err != nil {
 		slog.Warn("init workflow manager failed", "err", err)

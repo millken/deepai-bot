@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -362,6 +363,130 @@ func (s *Service) AddManualNote(ctx context.Context, req ManualNoteRequest) (Fin
 	}
 	s.recordFinding(SourceManual, axis)
 	return f, nil
+}
+
+// RecordWorkflowFinding validates, scrubs, deduplicates, and persists a finding emitted by findings.report(...) in a workflow run.
+func (s *Service) RecordWorkflowFinding(ctx context.Context, req WorkflowFindingRequest) (string, error) {
+	if req.DisableFindings || DisableFindingsFromContext(ctx) {
+		return "", nil
+	}
+	if s == nil || s.store == nil {
+		return "", fmt.Errorf("%w: findings service unavailable", ErrInvalidInput)
+	}
+	canonDir := s.store.ResolveProjectDir(req.WorkDir)
+	if canonDir == "" {
+		return "", fmt.Errorf("%w: work_dir is required", ErrInvalidInput)
+	}
+	rawTitle := strings.TrimSpace(req.Title)
+	rawDetail := strings.TrimSpace(req.Detail)
+	if rawTitle == "" || rawDetail == "" {
+		return "", fmt.Errorf("%w: title and detail are required", ErrInvalidInput)
+	}
+
+	axis := strings.ToLower(strings.TrimSpace(req.Axis))
+	if axis != AxisProjectDomain && axis != AxisAgentInvariant {
+		axis = AxisProjectDomain
+	}
+	targetHint := strings.ToLower(strings.TrimSpace(req.TargetHint))
+	switch targetHint {
+	case TargetCodeOrIssue, TargetProjectSkill, TargetWorkflowGuard, TargetGlobalHarness:
+	default:
+		targetHint = TargetCodeOrIssue
+	}
+	var severity string
+	switch strings.ToLower(strings.TrimSpace(req.Severity)) {
+	case "critical", "p0", "p1", SeverityHigh:
+		severity = SeverityHigh
+	case "p3", "info", SeverityLow:
+		severity = SeverityLow
+	default:
+		severity = SeverityMedium
+	}
+
+	var secrets []string
+	if s.cfg.Secrets != nil {
+		var err error
+		secrets, err = s.cfg.Secrets.ListSecretValues(ctx, "")
+		if err != nil {
+			s.recordDropped("secret_store_err")
+			return "", fmt.Errorf("list bot secrets: %w", err)
+		}
+	}
+
+	title := CropSanitizedText(strings.TrimSpace(ScrubFullText(rawTitle, secrets)), MaxTitleBytes)
+	detail := CropSanitizedText(strings.TrimSpace(ScrubFullText(rawDetail, secrets)), MaxManualNoteBytes)
+	if title == "" || detail == "" {
+		return "", fmt.Errorf("%w: title and detail became empty after sanitization", ErrInvalidInput)
+	}
+	evidence := CropSanitizedText(strings.TrimSpace(ScrubFullText(req.Evidence, secrets)), MaxEvidenceBytes)
+
+	var files []string
+	for _, fp := range req.Files {
+		fp = strings.TrimSpace(ScrubFullText(fp, secrets))
+		if fp == "" {
+			continue
+		}
+		if filepath.IsAbs(fp) {
+			if rel, rerr := filepath.Rel(canonDir, filepath.Clean(fp)); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				fp = filepath.ToSlash(rel)
+			}
+		}
+		if !slices.Contains(files, fp) {
+			files = append(files, fp)
+		}
+	}
+
+	prov := map[string]string{"plane": PlaneWorkflow}
+	if runID := strings.TrimSpace(req.RunID); runID != "" {
+		prov["run_id"] = runID
+	}
+	if wfName := strings.TrimSpace(req.WorkflowName); wfName != "" {
+		prov["workflow"] = wfName
+	}
+	if cat := strings.TrimSpace(ScrubFullText(req.Category, secrets)); cat != "" {
+		prov["category"] = CropSanitizedText(cat, 64)
+	}
+	if req.Confidence > 0 {
+		prov["confidence"] = strconv.Itoa(min(req.Confidence, 100))
+	}
+
+	head, dirty := s.store.GitSnapshot(ctx, canonDir)
+	now := time.Now().UTC()
+	f := Finding{
+		ProjectDir: canonDir,
+		Source:     SourceWorkflow,
+		Plane:      PlaneWorkflow,
+		SignalKind: SignalWorkflowReport,
+		Axis:       axis,
+		TargetHint: targetHint,
+		Severity:   severity,
+		Status:     StatusOpen,
+		Title:      title,
+		Detail:     detail,
+		Files:      files,
+		Evidence:   evidence,
+		Provenance: prov,
+		GitHead:    head,
+		GitDirty:   dirty,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+
+	targetKey := strings.TrimSpace(ScrubFullText(req.DedupKey, secrets))
+	if targetKey == "" {
+		sortedFiles := slices.Clone(files)
+		slices.Sort(sortedFiles)
+		targetKey = strings.ToLower(title) + "|" + strings.Join(sortedFiles, ",")
+	}
+	id, suppressed, err := s.store.UpsertHardSignal(ctx, &f, targetKey, now)
+	if err != nil {
+		s.recordDropped("write_error")
+		return "", err
+	}
+	if !suppressed {
+		s.recordFinding(SourceWorkflow, axis)
+	}
+	return id, nil
 }
 
 func (s *Service) runIngestWorker(ctx context.Context) {

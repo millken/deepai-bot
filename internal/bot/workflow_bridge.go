@@ -2,10 +2,12 @@ package bot
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,6 +61,7 @@ func WorkflowOnEvent(m *Manager) func(wfsvc.WireEvent) {
 					payload["total_tokens"] = rv.TotalTokens
 					payload["agent_calls"] = rv.AgentCalls
 					payload["world_calls"] = rv.WorldCalls
+					payload["findings_recorded"] = rv.FindingsRecorded
 				}
 			}
 			m.global.publish(Event{
@@ -92,6 +95,32 @@ func WorkflowOnEvent(m *Manager) func(wfsvc.WireEvent) {
 				}
 			}
 		}
+	}
+}
+
+// WorkflowRecordFinding returns a wfsvc.Options.RecordFinding callback that writes
+// workflow findings directly into m.Findings() (findings.db) when attached.
+func WorkflowRecordFinding(m *Manager) func(context.Context, string, string, string, bool, workflow.FindingInput) (string, error) {
+	return func(ctx context.Context, workDir, runID, workflowName string, disableFindings bool, item workflow.FindingInput) (string, error) {
+		svc := m.Findings()
+		if svc == nil {
+			return "", nil
+		}
+		return svc.RecordWorkflowFinding(ctx, findings.WorkflowFindingRequest{
+			WorkDir:         workDir,
+			RunID:           runID,
+			WorkflowName:    workflowName,
+			DisableFindings: disableFindings,
+			Title:           item.Title,
+			Detail:          item.Detail,
+			Severity:        item.Severity,
+			Files:           item.Files,
+			Evidence:        item.Evidence,
+			Category:        item.Category,
+			Confidence:      item.Confidence,
+			Axis:            item.Category,
+			DedupKey:        item.DedupKey,
+		})
 	}
 }
 
@@ -174,6 +203,43 @@ func (s *Server) validateWorkflowWorkDir(w http.ResponseWriter, r *http.Request,
 	return raw, true
 }
 
+func (s *Server) isAllowedNonAdminWorkspace(dir string) bool {
+	canon := canonicalDir(dir)
+	if canon == "" {
+		return false
+	}
+	defaultCanon := canonicalDir(s.m.opts.WorkDir)
+	if defaultCanon != "" && canon == defaultCanon {
+		return true
+	}
+	if !s.m.opts.MultiWorkspace {
+		return defaultCanon == ""
+	}
+	for _, ws := range s.m.Workspaces() {
+		if canonicalDir(ws) == canon {
+			return true
+		}
+	}
+	return false
+}
+
+// authorizeWorkflowRunAccess prevents non-admin callers from inspecting, downloading,
+// cancelling, or deleting in-memory runs belonging to unregistered workspaces when work_dir is omitted.
+func (s *Server) authorizeWorkflowRunAccess(w http.ResponseWriter, r *http.Request, wf *wfsvc.Manager, runID, workDir string) bool {
+	if principalFromContext(r.Context()).IsAdmin() {
+		return true
+	}
+	rv, err := wf.GetRun(runID, workDir)
+	if err != nil {
+		return true
+	}
+	if rv.WorkDir != "" && !s.isAllowedNonAdminWorkspace(rv.WorkDir) {
+		writeError(w, http.StatusForbidden, "forbidden_path", fmt.Sprintf("%s: workspace %s is not registered", ErrForbiddenPath, rv.WorkDir))
+		return false
+	}
+	return true
+}
+
 func workflowErrorStatus(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, wfsvc.ErrInvalidPath):
@@ -245,6 +311,10 @@ func (s *Server) handleSaveWorkflowScript(w http.ResponseWriter, r *http.Request
 	if !readJSON(w, r, &req, false) {
 		return
 	}
+	if strings.EqualFold(strings.TrimSpace(req.Scope), "global") && !principalFromContext(r.Context()).IsAdmin() {
+		writeError(w, http.StatusForbidden, "forbidden", "admin token required to modify global workflows")
+		return
+	}
 	workDir, ok := s.validateWorkflowWorkDir(w, r, req.WorkDir)
 	if !ok {
 		return
@@ -260,6 +330,10 @@ func (s *Server) handleSaveWorkflowScript(w http.ResponseWriter, r *http.Request
 func (s *Server) handlePromoteWorkflow(w http.ResponseWriter, r *http.Request) {
 	wf, ok := s.requireWorkflowWrite(w, r)
 	if !ok {
+		return
+	}
+	if !principalFromContext(r.Context()).IsAdmin() {
+		writeError(w, http.StatusForbidden, "forbidden", "admin token required to promote global workflows")
 		return
 	}
 	var req struct {
@@ -429,7 +503,11 @@ func (s *Server) handleGetWorkflowRun(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rv, err := wf.GetRun(r.PathValue("id"), workDir)
+	runID := r.PathValue("id")
+	if !s.authorizeWorkflowRunAccess(w, r, wf, runID, workDir) {
+		return
+	}
+	rv, err := wf.GetRun(runID, workDir)
 	if err != nil {
 		workflowErrorStatus(w, err)
 		return
@@ -453,7 +531,11 @@ func (s *Server) handleGetWorkflowRunEvents(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	events, total, err := wf.GetRunEvents(r.PathValue("id"), workDir, since, limit)
+	runID := r.PathValue("id")
+	if !s.authorizeWorkflowRunAccess(w, r, wf, runID, workDir) {
+		return
+	}
+	events, total, err := wf.GetRunEvents(runID, workDir, since, limit)
 	if err != nil {
 		workflowErrorStatus(w, err)
 		return
@@ -476,15 +558,25 @@ func (s *Server) handleGetWorkflowArtifact(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	data, ct, err := wf.ReadArtifact(r.PathValue("id"), workDir, r.PathValue("path"))
+	runID := r.PathValue("id")
+	if !s.authorizeWorkflowRunAccess(w, r, wf, runID, workDir) {
+		return
+	}
+	relPath := r.PathValue("path")
+	data, ct, err := wf.ReadArtifact(runID, workDir, relPath)
 	if err != nil {
 		workflowErrorStatus(w, err)
 		return
 	}
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "private, no-store")
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
+	}
+	if shouldForceAttachment(relPath, ct) {
+		safeName := sanitizeAttachmentName(filepath.Base(relPath))
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeName}))
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
@@ -496,13 +588,17 @@ func (s *Server) handleDeleteWorkflowScript(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
-	workDir, ok := s.validateWorkflowWorkDir(w, r, r.URL.Query().Get("work_dir"))
-	if !ok {
-		return
-	}
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
 	if scope == "" {
 		scope = "project"
+	}
+	if strings.EqualFold(scope, "global") && !principalFromContext(r.Context()).IsAdmin() {
+		writeError(w, http.StatusForbidden, "forbidden", "admin token required to delete global workflows")
+		return
+	}
+	workDir, ok := s.validateWorkflowWorkDir(w, r, r.URL.Query().Get("work_dir"))
+	if !ok {
+		return
 	}
 	if err := wf.DeleteScript(workDir, scope, name); err != nil {
 		workflowErrorStatus(w, err)
@@ -520,7 +616,11 @@ func (s *Server) handleDeleteWorkflowRun(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if err := wf.DeleteRun(r.PathValue("id"), workDir); err != nil {
+	runID := r.PathValue("id")
+	if !s.authorizeWorkflowRunAccess(w, r, wf, runID, workDir) {
+		return
+	}
+	if err := wf.DeleteRun(runID, workDir); err != nil {
 		workflowErrorStatus(w, err)
 		return
 	}
@@ -532,7 +632,15 @@ func (s *Server) handleCancelWorkflowRun(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if err := wf.CancelRun(r.PathValue("id")); err != nil {
+	workDir, ok := s.validateWorkflowWorkDir(w, r, r.URL.Query().Get("work_dir"))
+	if !ok {
+		return
+	}
+	runID := r.PathValue("id")
+	if !s.authorizeWorkflowRunAccess(w, r, wf, runID, workDir) {
+		return
+	}
+	if err := wf.CancelRunInWorkDir(runID, workDir); err != nil {
 		workflowErrorStatus(w, err)
 		return
 	}
@@ -573,12 +681,10 @@ func (s *Server) handleCleanWorkflows(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if req.DryRun {
-		wd := cmp.Or(workDir, s.m.opts.WorkDir)
-		writeJSON(w, http.StatusOK, previewCleanWorkflows(wd, olderThan))
-		return
-	}
-	res, err := wf.Clean(r.Context(), workDir, workflow.CleanOptions{OlderThan: olderThan})
+	res, err := wf.Clean(r.Context(), workDir, workflow.CleanOptions{
+		OlderThan: olderThan,
+		DryRun:    req.DryRun,
+	})
 	if err != nil {
 		workflowErrorStatus(w, err)
 		return
@@ -594,40 +700,18 @@ func (s *Server) handleCleanWorkflows(w http.ResponseWriter, r *http.Request) {
 	if out.RemovedWorktrees == nil {
 		out.RemovedWorktrees = []string{}
 	}
+	if req.DryRun {
+		for _, p := range out.RemovedRuns {
+			out.FreedBytes += dirSizeBytes(p)
+		}
+		for _, p := range out.RemovedWorktrees {
+			out.FreedBytes += dirSizeBytes(p)
+		}
+	}
 	for _, sk := range res.SkippedWorktrees {
 		out.Skipped = append(out.Skipped, workflowCleanSkipped{Path: sk.Path, Reason: sk.Reason})
 	}
 	writeJSON(w, http.StatusOK, out)
-}
-
-func previewCleanWorkflows(workDir string, olderThan time.Duration) workflowCleanResponse {
-	res := workflowCleanResponse{
-		RemovedRuns:      []string{},
-		RemovedWorktrees: []string{},
-		Skipped:          []workflowCleanSkipped{},
-	}
-	if strings.TrimSpace(workDir) == "" {
-		return res
-	}
-	cutoff := time.Now().Add(-olderThan)
-	runsDir := workflow.DefaultRunsDir(workDir)
-	entries, err := os.ReadDir(runsDir)
-	if err != nil {
-		return res
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		info, serr := e.Info()
-		if serr != nil || info.ModTime().After(cutoff) {
-			continue
-		}
-		full := filepath.Join(runsDir, e.Name())
-		res.RemovedRuns = append(res.RemovedRuns, full)
-		res.FreedBytes += dirSizeBytes(full)
-	}
-	return res
 }
 
 func dirSizeBytes(root string) int64 {

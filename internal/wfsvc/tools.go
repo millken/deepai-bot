@@ -187,14 +187,13 @@ func (m *Manager) workflowAuthorTool(resolveWD func(map[string]any) string) mode
 func (m *Manager) workflowPromoteTool(resolveWD func(map[string]any) string) models.Tool {
 	return models.Tool{
 		Name:        "workflow_promote",
-		Description: "Promote a validated project workflow (.deepai/workflows/*.dwf.js) to global (~/.deepai/workflows/) so all workspaces can share it.",
+		Description: "Promote a validated project workflow (.deepai/workflows/*.dwf.js) to global (~/.deepai/workflows/) without overwriting existing global scripts.",
 		Groups:      []string{"workflow"},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"name":        map[string]any{"type": "string", "description": "Project workflow name or path to promote."},
 				"target_name": map[string]any{"type": "string", "description": "Optional target name in ~/.deepai/workflows/."},
-				"overwrite":   map[string]any{"type": "boolean", "description": "Overwrite an existing global workflow with the same name."},
 				"move":        map[string]any{"type": "boolean", "description": "Remove the project copy after promoting to global."},
 			},
 			"required": []string{"name"},
@@ -204,7 +203,7 @@ func (m *Manager) workflowPromoteTool(resolveWD func(map[string]any) string) mod
 				WorkDir:    resolveWD(call.Arguments),
 				Name:       strArg(call.Arguments, "name"),
 				TargetName: strArg(call.Arguments, "target_name"),
-				Overwrite:  boolArg(call.Arguments, "overwrite"),
+				Overwrite:  false,
 				Move:       boolArg(call.Arguments, "move"),
 			})
 			if err != nil {

@@ -328,7 +328,7 @@ func newWorkflowCmd() *cobra.Command {
 				"model":       authorModel,
 			}
 			base := resolveCLIAppAddr(addr)
-			resp, err := appAPIRequest(http.MethodPost, base+"/v1/workflows/author", resolveCLIToken(), "", body)
+			resp, err := appAPIRequestWithTimeout(http.MethodPost, base+"/v1/workflows/author", resolveCLIToken(), "", body, 12*time.Minute)
 			if err != nil {
 				return err
 			}

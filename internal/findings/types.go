@@ -27,6 +27,7 @@ const (
 	SourceManual     = "manual"
 	SourceHardSignal = "hard_signal"
 	SourceObserver   = "observer"
+	SourceWorkflow   = "workflow"
 
 	PlaneChat     = "chat"
 	PlaneSwarm    = "swarm"
@@ -61,6 +62,7 @@ const (
 	SignalScheduleRunDegraded = "schedule_run_degraded"
 	SignalSideObservation     = "side_observation"
 	SignalUserSteerCorrection = "user_steer_correction"
+	SignalWorkflowReport      = "workflow_finding"
 
 	MaxManualNoteBytes    = 8 << 10
 	MaxEventMetrics       = 32
@@ -289,6 +291,24 @@ type ManualNoteRequest struct {
 	Axis       string   `json:"axis,omitempty"`
 	TargetHint string   `json:"target_hint,omitempty"`
 	Severity   string   `json:"severity,omitempty"`
+}
+
+// WorkflowFindingRequest records a structured finding reported directly from a .dwf.js workflow via findings.report(...).
+type WorkflowFindingRequest struct {
+	WorkDir         string
+	RunID           string
+	WorkflowName    string
+	DisableFindings bool
+	Title           string
+	Detail          string
+	Severity        string
+	Files           []string
+	Evidence        string
+	Category        string
+	Confidence      int
+	Axis            string
+	TargetHint      string
+	DedupKey        string
 }
 
 // TriageInput provides the read-only snapshot passed to a TriageAnalyzer.

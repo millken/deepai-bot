@@ -26,6 +26,7 @@ import (
 	"github.com/millken/deepai/pkg/llm"
 	"github.com/millken/deepai/pkg/mcp"
 	"github.com/millken/deepai/pkg/models"
+	"github.com/millken/deepai/pkg/runcode"
 	"github.com/millken/deepai/pkg/skill"
 	"github.com/millken/deepai/pkg/tools"
 	"github.com/millken/deepai/pkg/tools/builtin"
@@ -471,6 +472,7 @@ func registerTools(registry *tools.Registry, modelReg *llm.ModelRegistry, defaul
 		tools.TaskTool(agent.NewSubagentPool(subExecutor, subagentTimeout), agentOpts),
 	}
 	all = append(all, builtin.FileTools()...)
+	all = append(all, runcode.RunCodeTool())
 	all = append(all, builtin.RecallOutputTool(agent.DefaultOffloadDir()))
 	all = append(all, builtin.WebTools()...)
 	all = append(all, builtin.TodoWriteTool())

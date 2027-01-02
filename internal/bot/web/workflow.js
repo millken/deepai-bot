@@ -99,8 +99,10 @@ function eventTypeBadgeClass(type) {
     case "phase": return "wf-ev-phase";
     case "error": return "wf-ev-error";
     case "agent_start":
+    case "agent_progress":
     case "agent_end": return "wf-ev-agent";
     case "board_item": return "wf-ev-board";
+    case "findings_reported":
     case "artifact": return "wf-ev-artifact";
     case "finish": return "wf-ev-finish";
     default: return "wf-ev-log";
@@ -143,14 +145,15 @@ function isValidationOK(val) {
   return !Array.isArray(val.errors) || val.errors.length === 0;
 }
 
-// Rebuilds a phase → agent step tree from the flat event stream. Events emitted
-// while an agent is open belong to that agent; everything else lands in its phase.
+// Rebuilds a phase → agent step tree from the flat event stream, tracking parallel
+// open agents by task_id so Promise.all fan-outs never clobber sibling step nodes.
 function buildStepGraph(events, run) {
   const live = isRunActive(run);
   const groups = [];
   const byTask = new Map();
+  const openAgents = new Map();
   let cur = null;
-  let curNode = null;
+  let lastOpenNode = null;
   const ensureGroup = (name) => {
     if (!cur || cur.name !== name) {
       cur = { key: `g${groups.length}`, name, status: "done", startedAt: "", endedAt: "", agents: [], others: [] };
@@ -161,7 +164,6 @@ function buildStepGraph(events, run) {
     const type = ev.type || "log";
     if (type === "phase") {
       ensureGroup(ev.phase || ev.message || "phase");
-      curNode = null;
       cur.startedAt = cur.startedAt || ev.ts || "";
       continue;
     }
@@ -169,8 +171,9 @@ function buildStepGraph(events, run) {
     cur.endedAt = ev.ts || cur.endedAt;
     const d = ev.data || {};
     if (type === "agent_start") {
+      const key = d.task_id || `${cur.key}:a${cur.agents.length}`;
       const node = {
-        key: d.task_id || `${cur.key}:a${cur.agents.length}`,
+        key,
         label: ev.message || d.actor || "agent",
         role: d.role || "",
         phase: cur.name,
@@ -183,15 +186,27 @@ function buildStepGraph(events, run) {
         schemaRetries: 0,
         error: "",
         budget: false,
+        liveActivity: "",
         events: [],
       };
       cur.agents.push(node);
       if (d.task_id) byTask.set(d.task_id, node);
-      curNode = node;
+      openAgents.set(key, node);
+      lastOpenNode = node;
+      continue;
+    }
+    if (type === "agent_progress") {
+      const node = (d.task_id && byTask.get(d.task_id)) || lastOpenNode;
+      if (node) {
+        node.liveActivity = ev.message || d.tool_name || d.phase || "";
+        if (d.tool_status === "ok" || d.tool_status === "error") {
+          node.events.push(ev);
+        }
+      }
       continue;
     }
     if (type === "agent_end") {
-      const node = (d.task_id && byTask.get(d.task_id)) || curNode;
+      const node = (d.task_id && byTask.get(d.task_id)) || lastOpenNode;
       if (node) {
         node.endedAt = ev.ts || "";
         node.durationMs = Number(d.duration_ms) || 0;
@@ -201,11 +216,21 @@ function buildStepGraph(events, run) {
         node.schemaRetries = Number(d.schema_retries) || 0;
         node.error = d.error || "";
         node.budget = Boolean(d.budget_exhausted);
+        node.liveActivity = "";
+        openAgents.delete(node.key);
       }
-      curNode = null;
+      lastOpenNode = openAgents.size ? Array.from(openAgents.values())[openAgents.size - 1] : null;
       continue;
     }
-    (curNode ? curNode.events : cur.others).push(ev);
+    if (type === "agent_heartbeat") {
+      const node = (d.task_id && byTask.get(d.task_id)) || lastOpenNode;
+      if (node && !node.liveActivity) {
+        node.liveActivity = ev.message || "执行中…";
+      }
+      continue;
+    }
+    const targetNode = (d.task_id && byTask.get(d.task_id)) || (openAgents.size === 1 ? lastOpenNode : null);
+    (targetNode ? targetNode.events : cur.others).push(ev);
   }
   let failed = null;
   groups.forEach((g, i) => {
@@ -281,6 +306,7 @@ export class WorkflowPaneController {
     this.activeTab = "scripts";
     this.elapsedTimer = null;
     this.authoring = false;
+    this.authorAbort = null;
     this.runningSubmit = false;
     this.promoting = false;
     this.promoteStatus = "";
@@ -581,6 +607,7 @@ export class WorkflowPaneController {
   async selectWorkflow(name, autoOpen = true) {
     if (!name) return;
     this.selectedName = name;
+    this.runOpts.dry_run = false;
     this.retryNotice = "";
     this.validationResult = null;
     this.editorStatus = "";
@@ -820,6 +847,10 @@ export class WorkflowPaneController {
   }
 
   closeAuthorModal() {
+    if (this.authoring && this.authorAbort) {
+      this.authorAbort.abort();
+      return;
+    }
     this.$("wfAuthorModal")?.classList.add("hidden");
   }
 
@@ -841,11 +872,14 @@ export class WorkflowPaneController {
       return;
     }
 
+    const abortCtl = new AbortController();
+    this.authorAbort = abortCtl;
     this.authoring = true;
     errEl?.classList.add("hidden");
     progEl?.classList.remove("hidden");
     if (submitBtn) submitBtn.disabled = true;
-    if (cancelBtn) cancelBtn.disabled = true;
+    const origCancelLabel = cancelBtn?.textContent || "取消";
+    if (cancelBtn) cancelBtn.textContent = "停止生成";
 
     try {
       const body = { work_dir: this.workDir(), goal };
@@ -854,9 +888,12 @@ export class WorkflowPaneController {
       const res = await this.api("/v1/workflows/author", {
         method: "POST",
         body: JSON.stringify(body),
+        signal: abortCtl.signal,
       });
       if (this.$("wfAuthorGoal")) this.$("wfAuthorGoal").value = "";
       if (this.$("wfAuthorPath")) this.$("wfAuthorPath").value = "";
+      this.authoring = false;
+      this.authorAbort = null;
       this.closeAuthorModal();
       await this.refreshWorkflows();
       const outPath = res.output_path || "";
@@ -869,20 +906,28 @@ export class WorkflowPaneController {
       if (matched) {
         await this.selectWorkflow(matched.name, false);
         this.editorOpen = true;
-        this.renderScriptDetail();
       } else if (cleanName) {
         await this.selectWorkflow(cleanName, false);
+        this.editorOpen = true;
       }
+      this.runOpts.dry_run = true;
+      if (res.response) {
+        const firstLine = String(res.response).trim().split("\n")[0];
+        this.scriptNotice = `已生成工作流${firstLine ? "：" + firstLine.slice(0, 120) : ""}（已默认勾选 Dry Run 供首轮验证）`;
+        this.scriptNoticeIsError = false;
+      }
+      this.renderScripts();
     } catch (err) {
       if (errEl) {
-        errEl.textContent = "生成失败：" + err.message;
+        errEl.textContent = abortCtl.signal.aborted ? "已取消生成" : ("生成失败：" + err.message);
         errEl.classList.remove("hidden");
       }
     } finally {
       this.authoring = false;
+      this.authorAbort = null;
       progEl?.classList.add("hidden");
       if (submitBtn) submitBtn.disabled = false;
-      if (cancelBtn) cancelBtn.disabled = false;
+      if (cancelBtn) cancelBtn.textContent = origCancelLabel;
     }
   }
 
@@ -899,14 +944,28 @@ export class WorkflowPaneController {
     if (autoOpen) this.show("runs");
     this.renderRuns();
     try {
+      const pageLimit = 2000;
       const [run, evData] = await Promise.all([
         this.api(`/v1/workflows/runs/${encodeURIComponent(runId)}${this.qs()}`),
-        this.api(`/v1/workflows/runs/${encodeURIComponent(runId)}/events${this.qs({ since: 0, limit: 200 })}`),
+        this.api(`/v1/workflows/runs/${encodeURIComponent(runId)}/events${this.qs({ since: 0, limit: pageLimit })}`),
       ]);
+      if (this.selectedRunId !== runId) return;
       this.selectedRun = run;
       this.upsertRun(run);
-      this.events = Array.isArray(evData.events) ? evData.events : [];
-      this.eventsTotal = Number(evData.total ?? this.events.length);
+      let evs = Array.isArray(evData.events) ? evData.events : [];
+      const total = Number(evData.total ?? evs.length);
+      if (total > evs.length) {
+        const tailSince = Math.max(evs.length, total - pageLimit);
+        const tailData = await this.api(
+          `/v1/workflows/runs/${encodeURIComponent(runId)}/events${this.qs({ since: tailSince, limit: pageLimit })}`
+        );
+        if (this.selectedRunId !== runId) return;
+        if (Array.isArray(tailData.events) && tailData.events.length) {
+          evs = evs.concat(tailData.events);
+        }
+      }
+      this.events = evs;
+      this.eventsTotal = total;
       this.renderRuns();
       this.syncTicker();
     } catch (err) {
@@ -953,7 +1012,7 @@ export class WorkflowPaneController {
   async cancelRun(runId) {
     if (!runId) return;
     try {
-      await this.api(`/v1/workflows/runs/${encodeURIComponent(runId)}/cancel`, {
+      await this.api(`/v1/workflows/runs/${encodeURIComponent(runId)}/cancel${this.qs()}`, {
         method: "POST",
       });
     } catch (err) {
@@ -1129,8 +1188,25 @@ export class WorkflowPaneController {
     if (countEl) countEl.textContent = String(this.runs.length);
   }
 
+  matchesActiveWorkDir(wd) {
+    const active = this.workDir();
+    return !active || !wd || active === wd;
+  }
+
+  evictOldestNonStructuralEvent() {
+    const idx = this.events.findIndex((e) =>
+      e.type === "agent_progress" ||
+      e.type === "world_run_heartbeat" ||
+      e.type === "agent_heartbeat" ||
+      e.type === "log"
+    );
+    if (idx >= 0) this.events.splice(idx, 1);
+    else this.events.shift();
+  }
+
   applyRunStarted(run) {
     if (!run || !run.run_id) return;
+    if (!this.matchesActiveWorkDir(run.work_dir) && this.selectedRunId !== run.run_id) return;
     this.upsertRun(run);
     if (this.selectedRunId === run.run_id) {
       this.selectedRun = run;
@@ -1142,17 +1218,22 @@ export class WorkflowPaneController {
 
   applyWorkflowEvent(payload) {
     if (payload?.author) {
-      this.applyAuthorEvent(payload);
+      if (this.matchesActiveWorkDir(payload.work_dir)) {
+        this.applyAuthorEvent(payload);
+      }
       return;
     }
     if (!payload || !payload.run_id) return;
+    if (!this.matchesActiveWorkDir(payload.work_dir) && this.selectedRunId !== payload.run_id) return;
+    const isEphemeral = payload.event?.type === "agent_progress";
     const run = this.runs.find((r) => r.run_id === payload.run_id);
     if (run) {
       if (payload.phase) run.phase = payload.phase;
       if (typeof payload.total_tokens === "number") run.total_tokens = payload.total_tokens;
       if (typeof payload.agent_calls === "number") run.agent_calls = payload.agent_calls;
       if (typeof payload.world_calls === "number") run.world_calls = payload.world_calls;
-      run.event_count = (run.event_count || 0) + 1;
+      if (typeof payload.findings_recorded === "number") run.findings_recorded = payload.findings_recorded;
+      if (!isEphemeral) run.event_count = (run.event_count || 0) + 1;
       if (payload.event?.type === "artifact") {
         this.refreshSingleRun(payload.run_id);
       }
@@ -1160,9 +1241,21 @@ export class WorkflowPaneController {
     if (this.selectedRunId === payload.run_id) {
       if (run) this.selectedRun = run;
       if (payload.event) {
-        this.events.push(payload.event);
-        this.eventsTotal = Math.max(this.eventsTotal + 1, this.events.length);
-        if (this.events.length > 400) this.events.shift();
+        const d = payload.event.data || {};
+        const isTransientProgress = isEphemeral && d.tool_status !== "ok" && d.tool_status !== "error";
+        if (isTransientProgress && d.task_id) {
+          const prevIdx = this.events.findLastIndex(
+            (e) => e.type === "agent_progress" && e.data?.task_id === d.task_id && e.data?.tool_status !== "ok" && e.data?.tool_status !== "error"
+          );
+          if (prevIdx >= 0) this.events[prevIdx] = payload.event;
+          else this.events.push(payload.event);
+        } else {
+          this.events.push(payload.event);
+        }
+        if (!isEphemeral) {
+          this.eventsTotal = Math.max(this.eventsTotal + 1, this.events.length);
+        }
+        if (this.events.length > 2000) this.evictOldestNonStructuralEvent();
       }
       if (this.isOpen() && this.activeTab === "runs") {
         this.renderRunDetail(true);
@@ -1209,6 +1302,7 @@ export class WorkflowPaneController {
 
   applyRunFinished(run) {
     if (!run || !run.run_id) return;
+    if (!this.matchesActiveWorkDir(run.work_dir) && this.selectedRunId !== run.run_id) return;
     this.upsertRun({ ...run, live: false });
     if (this.selectedRunId === run.run_id) {
       this.selectedRun = { ...run, live: false };
@@ -1468,6 +1562,7 @@ export class WorkflowPaneController {
           <span>${fmtShortNum(r.total_tokens)} tok</span>
           <span>${r.agent_calls || 0} agents</span>
           <span>${r.world_calls || 0} world</span>
+          ${r.findings_recorded ? `<span>${r.findings_recorded} findings</span>` : ""}
         </div>
       </div>`;
     }).join("");
@@ -1563,11 +1658,12 @@ export class WorkflowPaneController {
 
     const stepsHTML = graph.groups.length
       ? `<div class="wf-steps">${graph.groups.map((g) => {
-          const others = g.others.filter((ev) => ev.type !== "world_run_heartbeat");
+          const others = g.others.filter((ev) => ev.type !== "world_run_heartbeat" && ev.type !== "agent_heartbeat");
           const logsOpen = this.expandedPhaseLogs.has(g.key);
           const nodesHTML = g.agents.map((n) => {
             const open = this.expandedSteps.has(n.key) || n.key === this.focusedStep;
             const meta = [
+              n.status === "running" && n.liveActivity ? n.liveActivity : "",
               n.endedAt ? fmtDurationMs(n.durationMs) : "",
               n.tokens ? `${fmtShortNum(n.tokens)} tok` : "",
               n.toolCalls ? `${n.toolCalls} tools` : "",
@@ -1622,6 +1718,7 @@ export class WorkflowPaneController {
         <div class="ov-stat"><b>${fmtShortNum(r.total_tokens)}</b><span class="muted xs">Tokens</span></div>
         <div class="ov-stat"><b>${r.agent_calls || 0}</b><span class="muted xs">Agents</span></div>
         <div class="ov-stat"><b>${r.world_calls || 0}</b><span class="muted xs">World</span></div>
+        ${r.findings_recorded ? `<div class="ov-stat"><b>${r.findings_recorded}</b><span class="muted xs">Findings</span></div>` : ""}
       </div>
       ${argsChips ? `<div class="wf-run-args"><span class="muted xs">参数</span>${argsChips}</div>` : ""}
       ${active && r.phase ? `<div class="muted xs">当前阶段：<code>${esc(r.phase)}</code></div>` : ""}
